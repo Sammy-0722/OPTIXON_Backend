@@ -51,14 +51,19 @@ public class CameraMonitorController : ControllerBase
     public IActionResult Status() => Ok(_monitor.States.Values);
 
 
+    // Includes "shots": the list of best snapshots (one per person), newest first
     [HttpGet("{id}/state")]
     public IActionResult State(string id) =>
-    _monitor.States.TryGetValue(id, out var s) ? Ok(s) : NotFound();
+        _monitor.States.TryGetValue(id, out var s) ? Ok(s) : NotFound();
 
+    // The image of one snapshot card: /api/CameraMonitor/{id}/best?key=face:123
     [HttpGet("{id}/best")]
-    public IActionResult Best(string id) =>
-        _monitor.States.TryGetValue(id, out var s) && s.BestJpeg != null
-            ? File(s.BestJpeg, "image/jpeg") : NotFound();
+    public IActionResult Best(string id, [FromQuery] string key)
+    {
+        if (!_monitor.States.TryGetValue(id, out var s)) return NotFound();
+        var jpeg = s.GetShot(key);
+        return jpeg != null ? File(jpeg, "image/jpeg") : NotFound();
+    }
 
     // Smooth video: fresh frames from StreamHub, with the worker's latest boxes drawn on top
     [HttpGet("{id}/video")]

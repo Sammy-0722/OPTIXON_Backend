@@ -11,6 +11,22 @@ public sealed record PersonRow(string EmployeeId, string Name, float Similarity,
 
 public sealed record AlertRow(DateTime At, string? SnapshotUrl);
 
+// One best snapshot for one person (or one phone pick-up). Kept in memory only.
+public sealed class BestShot
+{
+    public string Key = "";
+    public string Name = "";
+    public byte[] Jpeg = Array.Empty<byte>();
+    public float Score;
+    public bool Phone;
+    public int Version;
+    public DateTime FirstAt;
+    public DateTime UpdatedAt;
+}
+
+// What the browser gets inside /state (no image bytes)
+public sealed record ShotInfo(string Key, string Name, bool Phone, int Version, DateTime FirstAt, DateTime UpdatedAt);
+
 public sealed class CameraState
 {
     public string CameraId { get; init; } = "";
@@ -21,10 +37,68 @@ public sealed class CameraState
     public bool AlertActive { get; set; }
     public List<AlertRow> Alerts { get; set; } = new();
     public List<PersonRow> People { get; set; } = new();
-    public int BestVersion { get; set; }
     [JsonIgnore] public CameraOverlay? Overlay { get; set; }
-    [JsonIgnore] public byte[]? BestJpeg { get; set; }
     public double HeldSeconds { get; set; }
+
+    // ---- best snapshot per person ----
+    private const int MaxShots = 30;
+    private readonly object _lock = new();
+    private readonly Dictionary<string, BestShot> _bests = new();
+
+    // Newest person first (like a playlist). Serialized into /state.
+    public IReadOnlyList<ShotInfo> Shots
+    {
+        get
+        {
+            lock (_lock)
+                return _bests.Values
+                    .OrderByDescending(b => b.FirstAt)
+                    .Select(b => new ShotInfo(b.Key, b.Name, b.Phone, b.Version, b.FirstAt, b.UpdatedAt))
+                    .ToList();
+        }
+    }
+
+    public byte[]? GetShot(string key)
+    {
+        lock (_lock) return _bests.TryGetValue(key, out var b) ? b.Jpeg : null;
+    }
+
+    // paint() is only called when the shot is new or better, so a JPEG is not encoded every frame
+    public void Offer(string key, string name, bool phone, float score, Func<byte[]> paint)
+    {
+        lock (_lock)
+        {
+            var now = DateTime.UtcNow;
+
+            if (_bests.TryGetValue(key, out var b))
+            {
+                b.UpdatedAt = now;
+                b.Name = name;
+                if (score <= b.Score + 0.02f) return;
+
+                b.Jpeg = paint();
+                b.Score = score;
+                b.Phone = phone;
+                b.Version++;
+                return;
+            }
+
+            _bests[key] = new BestShot
+            {
+                Key = key,
+                Name = name,
+                Jpeg = paint(),
+                Score = score,
+                Phone = phone,
+                Version = 1,
+                FirstAt = now,
+                UpdatedAt = now
+            };
+
+            if (_bests.Count > MaxShots)   // drop the card that was updated longest ago
+                _bests.Remove(_bests.Values.OrderBy(x => x.UpdatedAt).First().Key);
+        }
+    }
 }
 
 public sealed class CameraMonitor : BackgroundService
@@ -130,10 +204,9 @@ public sealed class CameraMonitor : BackgroundService
         DateTime? heldSince = null;
         var lastHeld = DateTime.MinValue;
         var alerted = false;
+        var phoneSession = 0;   // a new number each time a phone is picked up, so each pick-up gets its own card
 
         var people = new Dictionary<string, PersonRow>();
-        var bestScore = 0f;
-        var lastAnything = DateTime.MinValue;
 
         while (!ct.IsCancellationRequested)
         {
@@ -155,8 +228,10 @@ public sealed class CameraMonitor : BackgroundService
 
                 var faceBoxes = new List<OverlayBox>();
                 var phoneBoxes = new List<OverlayBox>();
-                var score = 0f;
                 var fireAlert = false;
+
+                // Snapshot candidates found in this frame: one per person, one per phone pick-up
+                var candidates = new List<(string Key, string Name, float Score, bool Phone, OverlayBox Box)>();
 
                 // ---------------- FACE ----------------
                 if (doFace)
@@ -186,7 +261,10 @@ public sealed class CameraMonitor : BackgroundService
                         faceBoxes.Add(new OverlayBox(f.X, f.Y, f.Width, f.Height,
                             r.Recognized ? $"{r.Name} {r.Similarity * 100:0}%" : "Unknown", r.Recognized));
 
-                        score = Math.Max(score, r.Recognized ? f.DetectionConfidence : f.DetectionConfidence * 0.5f);
+                        // one snapshot card per person (all unknown faces share the "UNKNOWN" card)
+                        candidates.Add(($"face:{r.EmployeeId}", r.Name,
+                            r.Recognized ? f.DetectionConfidence : f.DetectionConfidence * 0.5f,
+                            false, faceBoxes[^1]));
 
                         people[r.EmployeeId] = people.TryGetValue(r.EmployeeId, out var p)
                             ? p with { Name = r.Name, Similarity = Math.Max(p.Similarity, r.Similarity), LastSeen = now }
@@ -222,13 +300,17 @@ public sealed class CameraMonitor : BackgroundService
                     {
                         phoneBoxes.Add(new OverlayBox(p.X, p.Y, p.Width, p.Height,
                             $"phone in hand {p.Confidence * 100:0}%", true));
-                        score = Math.Max(score, 1f + p.Confidence);   // a phone beats any face for "best"
                     }
 
                     if (held.Count > 0)
                     {
                         lastHeld = now;
-                        heldSince ??= now;
+                        if (heldSince == null) { heldSince = now; phoneSession++; }
+
+                        // a phone card ranks above face cards (score above 1)
+                        candidates.Add(($"phone-{phoneSession}", "Phone in hand",
+                            1f + held.Max(h => h.Confidence), true, phoneBoxes[0]));
+
                         if (!alerted && (now - heldSince.Value).TotalSeconds >= AlertAfterSeconds)
                         {
                             alerted = true;
@@ -242,24 +324,27 @@ public sealed class CameraMonitor : BackgroundService
                     state.HeldSeconds = held.Count > 0 && heldSince.HasValue ? (now - heldSince.Value).TotalSeconds : 0;
                 }
 
-
                 // ---------------- publish for the viewer ----------------
                 var overlay = new CameraOverlay(faceBoxes, phoneBoxes, now);
                 state.Overlay = faceBoxes.Count + phoneBoxes.Count > 0 ? overlay : null;
 
-                if (score > 0) lastAnything = now;
-                else if ((now - lastAnything).TotalSeconds > 10) bestScore = 0;
-
-                if (score > bestScore + 0.02f)
+                foreach (var c in candidates)
                 {
-                    bestScore = score;
-                    state.BestJpeg = Paint(frame, overlay);
-                    state.BestVersion++;
+                    // a face card shows only that person's box; a phone card shows everything in the frame
+                    var ov = c.Phone
+                        ? overlay
+                        : new CameraOverlay(new List<OverlayBox> { c.Box }, new List<OverlayBox>(), now);
+
+                    state.Offer(c.Key, c.Name, c.Phone, c.Score, () => Paint(frame, ov));
                 }
 
                 if (fireAlert)
                 {
                     state.AlertActive = true;
+
+                    // the alert frame becomes this phone's card
+                    state.Offer($"phone-{phoneSession}", "Phone in hand", true, 100f, () => Paint(frame, overlay));
+
                     var saved = await _snapshots.SaveAsync(Paint(frame, overlay), null, _baseUrl, ct);
                     state.Alerts = state.Alerts.Prepend(new AlertRow(now, saved?.Url)).Take(20).ToList();
                     Console.WriteLine($"[monitor] ALERT {cam.Name}: phone in hand for {AlertAfterSeconds:0}s");

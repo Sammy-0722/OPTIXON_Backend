@@ -17,7 +17,8 @@ public class CamerasController : ControllerBase
         _streamHub = streamHub;
     }
 
-    public record TestRequest(string Url);
+    // Force = true when a person pressed a button, false for automatic checks (they respect the pause)
+    public record TestRequest(string Url, bool Force = true);
 
     // Opens the stream, grabs one frame and reports what it found.
     // Always answers 200 with ok = true/false, so the page can show the reason.
@@ -29,7 +30,7 @@ public class CamerasController : ControllerBase
             return Ok(new { ok = false, error = "Only http, https and rtsp links are allowed." });
 
         var timer = Stopwatch.StartNew();
-        var (jpeg, error) = await _streamHub.GetFrameAsync(request.Url);
+        var (jpeg, error) = await _streamHub.GetFrameAsync(request.Url, force: request.Force);
 
         if (jpeg == null)
             return Ok(new { ok = false, error = error ?? "No frame was received from the camera." });

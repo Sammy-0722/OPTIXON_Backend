@@ -1,0 +1,27 @@
+{
+  "image_points": [
+    [
+      923,
+      257
+    ],
+    [
+      474,
+      239
+    ],
+    [
+      183,
+      705
+    ],
+    [
+      1272,
+      714
+    ]
+  ],
+  "width_m": 10.0,
+  "length_m": 30.0,
+  "video": "C:\\Users\\asus\\OneDrive\\Desktop\\video.mp4",
+  "frame_size": [
+    1280,
+    720
+  ]
+}

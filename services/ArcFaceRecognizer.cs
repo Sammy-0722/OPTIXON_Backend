@@ -40,7 +40,7 @@ namespace AIManagement.Api.Services
 
             byte[] pixels = new byte[pixelCount];
 
-            // Bulk copy instead of accessing every pixel with Mat.At()
+           
             Marshal.Copy(
                 rgb.Data,
                 pixels,
