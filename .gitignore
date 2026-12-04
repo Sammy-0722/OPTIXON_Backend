@@ -5,3 +5,12 @@ bin/
 obj/
 .vs/
 Models/*.onnx
+# Uploaded videos
+uploads/
+
+# Generated recordings
+recordings/
+
+# Generated video files
+*.mp4
+*.avi

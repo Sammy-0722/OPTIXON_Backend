@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.SignalR;
 
+
 namespace AIManagement.Api.services;
 
 /// <summary>Pushes traffic messages to every browser connected to TrafficHub (or to one SignalR group).</summary>

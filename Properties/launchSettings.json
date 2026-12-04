@@ -7,7 +7,8 @@
       "launchBrowser": false,
       "applicationUrl": "http://*:5015",
       "environmentVariables": {
-        "ASPNETCORE_ENVIRONMENT": "Development"
+        "ASPNETCORE_ENVIRONMENT": "Development",
+        "FFMPEG_PATH": "C:\\Users\\asus\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Gyan.FFmpeg.Essentials_Microsoft.Winget.Source_8wekyb3d8bbwe\\ffmpeg-9.0.2-essentials_build\\bin\\ffmpeg.exe"
       }
     },
     "https": {
@@ -16,7 +17,8 @@
       "launchBrowser": false,
       "applicationUrl": "https://192.168.0.120:7285;http://192.168.0.120:5015",
       "environmentVariables": {
-        "ASPNETCORE_ENVIRONMENT": "Development"
+        "ASPNETCORE_ENVIRONMENT": "Development",
+        "FFMPEG_PATH": "C:\\Users\\asus\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Gyan.FFmpeg.Essentials_Microsoft.Winget.Source_8wekyb3d8bbwe\\ffmpeg-9.0.2-essentials_build\\bin\\ffmpeg.exe"
       }
     }
   }

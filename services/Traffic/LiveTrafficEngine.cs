@@ -1,5 +1,7 @@
 using OpenCvSharp;
 
+
+
 namespace AIManagement.Api.services;
 
 public sealed class LiveTrafficOptions
@@ -13,6 +15,10 @@ public sealed class LiveTrafficOptions
     public bool PlatesOnlyOnViolation { get; init; } = true;
     /// <summary>Per-vehicle state (plate crops etc.) is freed this many seconds after the vehicle was last seen.</summary>
     public double ForgetAfterS { get; init; } = 60;
+    public bool HideLaneColors { get; init; }
+    public bool HideSpeedZone { get; init; }
+    public bool HideOutside { get; init; }
+    public bool HidePlates { get; init; }
 }
 
 /// <summary>One tracked vehicle in the current frame: exactly what the React side needs.</summary>
@@ -83,6 +89,19 @@ public sealed class LiveTrafficEngine : IDisposable
         _edge = (int)(width * 0.01);
         _style = Display.GetLabelStyle(width, height);
         _opts = Overlay.OptsFromCfg(ParseOverlay(cfg.Overlay));
+        // page switches override default.yaml. A key containing "hide" means true = hide; otherwise true = show.
+        void Apply(string label, bool hide, params string[] words)
+        {
+            var hit = _opts.Keys.Where(k => words.All(w => k.Contains(w, StringComparison.OrdinalIgnoreCase))).ToList();
+            foreach (var k in hit)
+                _opts[k] = k.Contains("hide", StringComparison.OrdinalIgnoreCase) ? hide : !hide;
+            Console.WriteLine($"[overlay] {label}: " + (hit.Count == 0 ? "NO MATCHING KEY" : string.Join(", ", hit)));
+        }
+        Apply("lane colors", _opt.HideLaneColors, "lane");
+        Apply("speed zone", _opt.HideSpeedZone, "zone");
+        Apply("vehicles outside lanes", _opt.HideOutside, "outside");
+        Apply("plates", _opt.HidePlates, "plate");
+        Console.WriteLine("[overlay] all keys: " + string.Join(", ", _opts.Select(kv => $"{kv.Key}={kv.Value}")));
 
         _detector = new VehicleDetector(new DetectorSettings(
             ModelPaths.Resolve(cfg.Detector.Model, "Export it with:  yolo export model=yolo11n.pt format=onnx imgsz=" + cfg.Detector.ImgSz),

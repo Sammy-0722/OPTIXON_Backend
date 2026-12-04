@@ -40,6 +40,9 @@ builder.Services.AddSingleton<ITrafficBroadcaster, SignalRTrafficBroadcaster>();
 builder.Services.AddSingleton<TrafficProcessingService>();
 builder.Services.AddSingleton<ITrafficProcessingService>(sp => sp.GetRequiredService<TrafficProcessingService>());
 builder.Services.AddHostedService(sp => sp.GetRequiredService<TrafficProcessingService>());
+builder.Services.AddSingleton<TrafficRecordingService>();
+builder.Services.AddSingleton<TrafficUploadService>();
+builder.Services.AddSingleton<TrafficRenderService>();
 
 // Cameras
 builder.Services.AddSingleton<CameraStore>();
@@ -50,7 +53,9 @@ builder.Services.AddCors(o => o.AddPolicy("web", p => p
     .WithOrigins("http://localhost:3000", "http://127.0.0.1:3000")
     .AllowAnyHeader()
     .AllowAnyMethod()
-    .AllowCredentials()));                                       // NEW: required by SignalR
+    .AllowCredentials()));
+// NEW: required by SignalR
+builder.Services.AddSignalR();
 
 var app = builder.Build();
 
@@ -72,6 +77,7 @@ app.UseCors("web");
 app.UseAuthorization();
 
 app.MapControllers();
-app.MapHub<TrafficHub>("/hubs/traffic");                         // NEW
+app.MapHub<TrafficHub>("/hubs/traffic");
+
 
 app.Run();

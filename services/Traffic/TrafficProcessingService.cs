@@ -3,6 +3,7 @@ using System.Threading.Channels;
 using Microsoft.Extensions.Options;
 using OpenCvSharp;
 
+
 namespace AIManagement.Api.services;
 
 /// <summary>
@@ -15,10 +16,12 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
 {
     private sealed record Session(
         string Id, string Source, bool DoLane, bool DoSpeed, bool DoPlates, string? LanesPath, string? SpeedPath,
-        string? OcrProfile, bool PlatesOnlyOnViolation, double? LimitKmh, double? Confidence);
+        string? OcrProfile, bool PlatesOnlyOnViolation, double? LimitKmh, double? Confidence, bool SaveVideo,
+        bool HideLaneColors, bool HideSpeedZone, bool HideOutside, bool HidePlates);
 
     private sealed class Active
     {
+
         public Active(Session s) { S = s; }
         public Session S { get; }
         public CancellationTokenSource Cts { get; } = new();
@@ -30,6 +33,7 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
 
     private readonly ITrafficBroadcaster _broadcaster;
     private readonly PlateModelsService _plateModels;
+    private readonly TrafficRecordingService _recorder;
     private readonly TrafficOptions _opt;
     private readonly ILogger<TrafficProcessingService> _log;
 
@@ -41,15 +45,24 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
     private volatile string? _message;
     private volatile string? _sessionId;
     private volatile string? _source;
+    private volatile string? _recordingFile;
     private DateTimeOffset? _startedAt;
     private long _frames;
     private double _fps;
+    private volatile byte[]? _lastJpeg;
+    private volatile IReadOnlyList<LiveVehicle> _lastVehicles = Array.Empty<LiveVehicle>();
+    private volatile EngineStats? _lastStats;
+    private readonly object _evLock = new();
+    private readonly List<LiveEvent> _recentEvents = new();         // newest last, capped
     private Task? _frameSend;                                   // previous frame still being sent? then drop the next one
 
-    public TrafficProcessingService(ITrafficBroadcaster broadcaster, PlateModelsService plateModels,
-        IOptions<TrafficOptions> options, ILogger<TrafficProcessingService> log)
+    private readonly TrafficUploadService _uploads;
+
+    public TrafficProcessingService(ITrafficBroadcaster broadcaster, PlateModelsService plateModels, TrafficRecordingService recorder,
+        TrafficUploadService uploads, IOptions<TrafficOptions> options, ILogger<TrafficProcessingService> log)
     {
-        _broadcaster = broadcaster; _plateModels = plateModels; _opt = options.Value; _log = log;
+        _broadcaster = broadcaster; _plateModels = plateModels; _recorder = recorder; _uploads = uploads;
+        _opt = options.Value; _log = log;
     }
 
     // ============================================================ control API (called by the controller)
@@ -67,9 +80,12 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
         var active = new Active(session!);
         _active = active;
         _sessionId = session!.Id;
-        _source = RtspFrameGrabber.Redact(session.Source);
+        _source = string.IsNullOrWhiteSpace(req.UploadId) ? RtspFrameGrabber.Redact(session.Source) : "Uploaded video";
         _startedAt = DateTimeOffset.UtcNow;
         Interlocked.Exchange(ref _frames, 0); _fps = 0;
+        _recordingFile = null;
+        _lastJpeg = null; _lastStats = null; _lastVehicles = Array.Empty<LiveVehicle>();
+        lock (_evLock) _recentEvents.Clear();
         SetState("starting", null);
         _queue.Writer.TryWrite(active);
         return StartResult.Started;
@@ -86,19 +102,40 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
     }
 
     public TrafficStatus GetStatus() =>
-        new(_state, _message, _sessionId, _source, _startedAt, Interlocked.Read(ref _frames), Math.Round(_fps, 1));
+        new(_state, _message, _sessionId, _source, _startedAt, Interlocked.Read(ref _frames), Math.Round(_fps, 1), _recordingFile);
+
+    public TrafficResults GetResults()
+    {
+        LiveEvent[] events;
+        lock (_evLock) events = _recentEvents.Select(e => e with { ThumbBase64 = null }).ToArray();   // thumbnails left out: they are big
+        return new TrafficResults(_state, _sessionId, Interlocked.Read(ref _frames), Math.Round(_fps, 1),
+            _lastStats, _lastVehicles, events, _lastJpeg is not null);
+    }
+
+    public byte[]? GetSnapshotJpeg() => _lastJpeg;
 
     private string? Validate(StartTrafficRequest req, out Session? session)
     {
         session = null;
-        string src = (req.StreamUrl ?? "").Trim();
-        if (src.Length == 0) return "StreamUrl is required.";
 
-        bool isCamera = src.All(char.IsDigit);
-        bool allowedUrl = _opt.AllowedStreamPrefixes.Any(p => src.StartsWith(p, StringComparison.OrdinalIgnoreCase));
-        bool allowedFile = _opt.AllowFileSources && File.Exists(src);
-        if (!isCamera && !allowedUrl && !allowedFile)
-            return $"StreamUrl must start with one of: {string.Join(", ", _opt.AllowedStreamPrefixes)} (or be a camera index).";
+        string src;
+        if (!string.IsNullOrWhiteSpace(req.UploadId))
+        {
+            var path = _uploads.Resolve(req.UploadId);
+            if (path is null) return "The uploaded video was not found. Upload it again.";
+            src = path;
+        }
+        else
+        {
+            src = (req.StreamUrl ?? "").Trim();
+            if (src.Length == 0) return "StreamUrl or UploadId is required.";
+
+            bool isCamera = src.All(char.IsDigit);
+            bool allowedUrl = _opt.AllowedStreamPrefixes.Any(p => src.StartsWith(p, StringComparison.OrdinalIgnoreCase));
+            bool allowedFile = _opt.AllowFileSources && File.Exists(src);
+            if (!isCamera && !allowedUrl && !allowedFile)
+                return $"StreamUrl must start with one of: {string.Join(", ", _opt.AllowedStreamPrefixes)} (or be a camera index).";
+        }
 
         if (!req.DetectLanes && !req.DetectSpeed && !req.ReadPlates) return "Turn on at least one of lanes, speed or plates.";
         if (!File.Exists(Path.Combine("configs", "default.yaml")))
@@ -110,12 +147,12 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
             return "LanesFile is required (a file name inside the configs folder) and must exist.";
         if (req.DetectSpeed && (speed = ResolveCalibration(req.SpeedFile)) is null)
             return "SpeedFile is required (a file name inside the configs folder) and must exist.";
-
-        session = new Session(Guid.NewGuid().ToString("N")[..8], src, req.DetectLanes, req.DetectSpeed, req.ReadPlates,
-            lanes, speed, string.IsNullOrWhiteSpace(req.OcrProfile) ? null : req.OcrProfile.Trim(),
-            req.PlatesOnlyOnViolation, req.SpeedLimitKmh, req.Confidence);
-        return null;
+    session = new Session(Guid.NewGuid().ToString("N")[..8], src, req.DetectLanes, req.DetectSpeed, req.ReadPlates,
+        lanes, speed, string.IsNullOrWhiteSpace(req.OcrProfile) ? null : req.OcrProfile.Trim(),
+        req.PlatesOnlyOnViolation, req.SpeedLimitKmh, req.Confidence, req.SaveVideo,
+        req.HideLaneColors, req.HideSpeedZone, req.HideVehiclesOutsideLanes, req.HidePlates); return null;
     }
+
 
     /// <summary>Only a bare file name is accepted and it is looked up inside ./configs: no path tricks from the client.</summary>
     private static string? ResolveCalibration(string? name)
@@ -139,12 +176,18 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
                     await RunSessionAsync(active.S, linked.Token);
                     SetState("idle", null);
                 }
+                catch (KeyNotFoundException ex)
+                {
+                    _log.LogError(ex, "A calibration file has the wrong format");
+                    SetState("error", "A calibration file has the wrong format. Check that a lane file is chosen under Lane calibration and a speed file under Speed calibration.");
+                }
                 catch (OperationCanceledException) { SetState("idle", null); }
                 catch (Exception ex)
                 {
                     _log.LogError(ex, "Traffic analysis stopped with an error");
                     SetState("error", ex.Message);
                 }
+                
                 finally
                 {
                     active.Done.TrySetResult();
@@ -187,20 +230,21 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
             await Task.Delay(TimeSpan.FromSeconds(Math.Min(30, 2 * attempt)), ct);
         }
     }
-
     /// <summary>One connection to the stream, from open to drop/stop. Runs on a dedicated thread.</summary>
     private RunOutcome RunOnce(Session s, CancellationToken ct)
     {
         // fresh config per run: the engine writes the calibration path / overrides into it
         var cfg = AutonoxConfig.Load("configs/default.yaml");
+        _log.LogInformation("Traffic start: lanes={Lanes} speed={Speed}", s.LanesPath, s.SpeedPath);
         if (s.OcrProfile != null) cfg.Plates.OcrProfile = s.OcrProfile;
         if (s.LimitKmh is { } lim) cfg.Speed.LimitKmh = lim;
         if (s.Confidence is { } conf) cfg.Detector.Conf = conf;
 
         // shared across runs (loaded once per OCR profile by PlateModelsService)
         PlateModels? models = s.DoPlates ? _plateModels.Get(cfg.Plates.OcrProfile ?? "") : null;
-
-        using var grabber = new RtspFrameGrabber(s.Source);
+        double target = Math.Max(1, _opt.TargetFps);
+        string recordedFlags = $"L{Convert.ToInt32(s.HideLaneColors)}Z{Convert.ToInt32(s.HideSpeedZone)}O{Convert.ToInt32(s.HideOutside)}P{Convert.ToInt32(s.HidePlates)}";
+        using var grabber = new RtspFrameGrabber(s.Source, target);
         if (!grabber.WaitForFirstFrame(TimeSpan.FromSeconds(15)))
             throw new StreamUnavailableException("No frames received within 15 seconds.");
 
@@ -209,13 +253,21 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
             throw new StreamUnavailableException("The stream delivered no usable frame.");
 
         int srcW = first.Cols, srcH = first.Rows;
-        double target = Math.Max(1, _opt.TargetFps);
+        
         using var engine = new LiveTrafficEngine(cfg, new LiveTrafficOptions
         {
-            DoLane = s.DoLane, DoSpeed = s.DoSpeed, DoPlates = s.DoPlates,
-            LanesPath = s.LanesPath, SpeedPath = s.SpeedPath, PlatesOnlyOnViolation = s.PlatesOnlyOnViolation,
+            DoLane = s.DoLane,
+            DoSpeed = s.DoSpeed,
+            DoPlates = s.DoPlates,
+            LanesPath = s.LanesPath,
+            SpeedPath = s.SpeedPath,
+            PlatesOnlyOnViolation = s.PlatesOnlyOnViolation,
+            HideLaneColors = s.HideLaneColors,
+            HideSpeedZone = s.HideSpeedZone,
+            HideOutside = s.HideOutside,
+            HidePlates = s.HidePlates,
         }, models);
-        using (first) engine.Initialize(srcW, srcH, target, first);     // first frame = camera-motion reference
+        using (first) engine.Initialize(srcW, srcH, grabber.IsFile ? grabber.EffectiveFps : target, first);   // first frame = camera-motion reference
 
         SetState("running", null);
         var clock = Stopwatch.StartNew();
@@ -223,57 +275,145 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
         double lastStart = clock.Elapsed.TotalSeconds;
         int idx = 0;
         long frames = 0;
+        double lastLog = 0;
 
-        while (!ct.IsCancellationRequested)
+        RecordingWriter? rec = null;
+        TrafficRawCapture? rawCap = null;
+        bool recOff = false;
+        bool capOff = false;
+        try
         {
-            if (!grabber.TryTakeLatest(ref seq, out var frame, out double ts) || frame is null)
+            while (!ct.IsCancellationRequested)
             {
-                if (grabber.Faulted) return new RunOutcome(grabber.EndOfFile ? EndReason.EndOfFile : EndReason.StreamLost, frames);
-                Thread.Sleep(5);
-                continue;
+                if (!grabber.TryTakeLatest(ref seq, out var frame, out double ts) || frame is null)
+                {
+                    if (grabber.Faulted) return new RunOutcome(grabber.EndOfFile ? EndReason.EndOfFile : EndReason.StreamLost, frames);
+                    Thread.Sleep(5);
+                    continue;
+                }
+
+                double t0 = clock.Elapsed.TotalSeconds;
+                using (frame)
+                {
+                    // 0) clean copy FIRST: Process() draws the overlay into `frame`
+                    Mat? rawCopy = (s.SaveVideo && _opt.SaveRawForRerender && !capOff) ? frame.Clone() : null;
+                    try
+                    {
+                        // 1) detect, track, lanes, speed, selective plates. The overlay is drawn INTO `frame`.
+                        var result = engine.Process(frame, idx++, ts);
+                        frames++;
+                        Interlocked.Exchange(ref _frames, frames);
+                        double dt = t0 - lastStart; lastStart = t0;
+                        if (dt > 0) _fps = _fps == 0 ? 1 / dt : 0.9 * _fps + 0.1 * (1 / dt);
+
+                        // 2) broadcast
+                        var stats = engine.Stats(_fps);
+                        Broadcast(s, frame, result, stats, srcW, srcH);
+
+                        // 3) save the annotated frame to the result video
+                        if (s.SaveVideo && !recOff)
+                        {
+                            try
+                            {
+                                rec ??= _recorder.Begin(s.Id, frame.Cols, frame.Rows);
+                                _recordingFile = rec.FileName;
+                                rec.Write(frame, ts);
+                            }
+                            catch (Exception ex)
+                            {
+                                recOff = true;                  // do not retry on every frame; the analysis itself carries on
+                                _log.LogError(ex, "Saving the result video failed; analysis continues without it");
+                            }
+                        }
+
+                        // 4) hand the CLEAN frame + what was drawn to the background saver
+                        if (rawCopy is not null && rec is not null)
+                        {
+                            try
+                            {
+                                rawCap ??= _recorder.BeginCapture(rec.FileName, rawCopy.Cols, rawCopy.Rows, recordedFlags);
+                                rawCap.Enqueue(rawCopy, ts, result.Overlay);    // the capture now owns rawCopy
+                                rawCopy = null;
+                            }
+                            catch (Exception ex)
+                            {
+                                capOff = true;
+                                _log.LogError(ex, "Saving the data for re-rendering failed; this recording will only have the original video");
+                            }
+                        }
+
+                        if (t0 - lastLog >= 5)      // a heartbeat in the console: proof the detector is seeing vehicles
+                        {
+                            lastLog = t0;
+                            _log.LogInformation(
+                                "Traffic: {Frames} frames, {Fps:F1} fps, {Now} vehicles in view, {Unique} seen, {Lane} lane events, {Speed} speed events, {Plates} plates",
+                                frames, _fps, stats.VehiclesNow, stats.Unique, stats.LaneEvents, stats.SpeedEvents, stats.Plates);
+                        }
+                    }
+                    finally { rawCopy?.Dispose(); }     // still ours if it was not handed over
+                }
+
+                double spent = clock.Elapsed.TotalSeconds - t0;
+                if (!grabber.IsFile && spent < interval) Thread.Sleep(TimeSpan.FromSeconds(interval - spent));// frames arriving meanwhile are skipped
             }
-
-            double t0 = clock.Elapsed.TotalSeconds;
-            using (frame)
-            {
-                // 1) detect, track, lanes, speed, selective plates. The overlay is drawn INTO `frame`.
-                var result = engine.Process(frame, idx++, ts);
-                frames++;
-                Interlocked.Exchange(ref _frames, frames);
-                double dt = t0 - lastStart; lastStart = t0;
-                if (dt > 0) _fps = _fps == 0 ? 1 / dt : 0.9 * _fps + 0.1 * (1 / dt);
-
-                // 2) broadcast
-                Broadcast(s, frame, result, engine.Stats(_fps), srcW, srcH);
-            }
-
-            double spent = clock.Elapsed.TotalSeconds - t0;
-            if (spent < interval) Thread.Sleep(TimeSpan.FromSeconds(interval - spent));   // frames arriving meanwhile are skipped
+            return new RunOutcome(EndReason.Cancelled, frames);
         }
-        return new RunOutcome(EndReason.Cancelled, frames);
+        finally
+        {
+            if (rawCap is not null)
+            {
+                rawCap.Dispose();
+                if (rawCap.Faulted) _log.LogError("Saving the data for re-rendering failed; this recording will only have the original video");
+                else if (rawCap.Dropped > 0) _log.LogWarning("{N} frames were not kept for re-rendering because the disk or CPU could not keep up", rawCap.Dropped);
+            }
+            if (rec is not null) _recorder.Complete(rec);     // close the file and convert it in the background
+        }
     }
+
+
+
+
+
+
 
     // ============================================================ broadcasting
 
     private void Broadcast(Session s, Mat annotated, LiveFrameResult r, EngineStats stats, int srcW, int srcH)
     {
+        // Encoded once per frame: used for the snapshot endpoint and (if the client can keep up) for SignalR.
+        byte[] jpeg = EncodeJpeg(annotated, out int w, out int h);
+        _lastJpeg = jpeg; _lastVehicles = r.Vehicles; _lastStats = stats;
+
         // Violations must not be lost, so each is sent on its own, immediately.
         foreach (var ev in r.NewEvents)
+        {
+            RememberEvent(ev);
             Observe(_broadcaster.SendAsync(_opt.EventMethod, new TrafficEventPayload(s.Id, ev), _opt.HubGroup));
+        }
 
         // Frames are droppable: if the previous one is still on its way (slow client), skip this one
         // instead of queueing, so latency never builds up.
         if (_frameSend is { IsCompleted: false }) return;
 
-        string image = EncodeJpegBase64(annotated, out int w, out int h);
         var payload = new TrafficFramePayload(s.Id, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-            image, w, h, srcW, srcH, r.Vehicles, stats);
+            Convert.ToBase64String(jpeg), w, h, srcW, srcH, r.Vehicles, stats);
         _frameSend = _broadcaster.SendAsync(_opt.FrameMethod, payload, _opt.HubGroup);
         Observe(_frameSend);
     }
 
-    /// <summary>Annotated frame -> (optionally shrunk) JPEG -> base64 string.</summary>
-    private string EncodeJpegBase64(Mat annotated, out int width, out int height)
+    private void RememberEvent(LiveEvent ev)
+    {
+        lock (_evLock)
+        {
+            int i = ev.IsUpdate ? _recentEvents.FindIndex(e => e.Id == ev.Id) : -1;
+            if (i >= 0) _recentEvents[i] = _recentEvents[i] with { Detail = ev.Detail, Ts = ev.Ts };   // keep the thumbnail
+            else _recentEvents.Add(ev);
+            if (_recentEvents.Count > 100) _recentEvents.RemoveAt(0);
+        }
+    }
+
+    /// <summary>Annotated frame -> (optionally shrunk) JPEG bytes.</summary>
+    private byte[] EncodeJpeg(Mat annotated, out int width, out int height)
     {
         Mat src = annotated;
         Mat? small = null;
@@ -288,7 +428,7 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
         {
             width = src.Cols; height = src.Rows;
             Cv2.ImEncode(".jpg", src, out byte[] jpeg, new ImageEncodingParam(ImwriteFlags.JpegQuality, _opt.JpegQuality));
-            return Convert.ToBase64String(jpeg);
+            return jpeg;
         }
         finally { small?.Dispose(); }
     }

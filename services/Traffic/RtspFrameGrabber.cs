@@ -9,9 +9,10 @@ public sealed class StreamUnavailableException : Exception
 }
 
 /// <summary>
-/// Reads an RTSP stream (or a camera index, or a file for testing) on its own thread and keeps ONLY the newest
-/// frame. A slow consumer therefore skips frames instead of falling behind, and every frame carries the
-/// wall-clock time it arrived, which is what speed estimation needs (RTSP's reported fps is unreliable).
+/// Reads an RTSP stream (or a camera index, or a video file) on its own thread.
+/// Live sources: keeps ONLY the newest frame, stamped with the wall-clock time it arrived.
+/// Files: analysed offline. No frame is lost (the reader waits for the analysis), and each frame is stamped with
+/// its position in the video, so speeds are right however slowly the analysis runs.
 /// </summary>
 public sealed class RtspFrameGrabber : IDisposable
 {
@@ -21,6 +22,7 @@ public sealed class RtspFrameGrabber : IDisposable
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private readonly bool _isFile;
     private readonly double _fileFps;
+    private readonly int _fileStep;
     private Mat? _latest;
     private double _latestTs;
     private long _seq;
@@ -33,8 +35,11 @@ public sealed class RtspFrameGrabber : IDisposable
     /// <summary>True once the stream stopped delivering frames (network drop, camera off, end of file).</summary>
     public bool Faulted => _faulted;
     public bool EndOfFile => _endOfFile;
+    public bool IsFile => _isFile;
+    /// <summary>Frames per second of VIDEO time that reach the analysis (files only).</summary>
+    public double EffectiveFps => _fileFps / _fileStep;
 
-    public RtspFrameGrabber(string source)
+    public RtspFrameGrabber(string source, double targetFps = 0)
     {
         _isFile = File.Exists(source);
         _cap = int.TryParse(source, out var cam) ? new VideoCapture(cam)
@@ -49,6 +54,7 @@ public sealed class RtspFrameGrabber : IDisposable
         Height = (int)_cap.Get(VideoCaptureProperties.FrameHeight);
         double f = _cap.Get(VideoCaptureProperties.Fps);
         _fileFps = f > 0 && f < 240 ? f : 25;
+        _fileStep = _isFile && targetFps > 0 ? Math.Max(1, (int)Math.Round(_fileFps / targetFps)) : 1;
 
         _thread = new Thread(Loop) { IsBackground = true, Name = "rtsp-grabber" };
         _thread.Start();
@@ -57,10 +63,27 @@ public sealed class RtspFrameGrabber : IDisposable
     private void Loop()
     {
         int fails = 0;
+        long readIdx = 0;          // video frames read so far (files): each frame's position in video time
         try
         {
             while (!_stop)
             {
+                if (_isFile)
+                {
+                    // wait until the analysis has taken the previous frame, so no frame is ever dropped
+                    while (!_stop)
+                    {
+                        lock (_gate) { if (_latest is null) break; }
+                        Thread.Sleep(1);
+                    }
+                    if (_stop) break;
+                    for (int k = 1; k < _fileStep; k++)         // skip frames cheaply to match the analysis rate
+                    {
+                        if (!_cap.Grab()) break;
+                        readIdx++;
+                    }
+                }
+
                 var m = new Mat();
                 if (!_cap.Read(m) || m.Empty())
                 {
@@ -71,13 +94,13 @@ public sealed class RtspFrameGrabber : IDisposable
                     continue;
                 }
                 fails = 0;
-                double ts = _clock.Elapsed.TotalSeconds;
+                double ts = _isFile ? readIdx / _fileFps : _clock.Elapsed.TotalSeconds;
+                readIdx++;
                 lock (_gate)
                 {
-                    _latest?.Dispose();                                   // the consumer never saw it: drop
+                    _latest?.Dispose();                                   // live only: the consumer never saw it
                     _latest = m; _latestTs = ts; _seq++;
                 }
-                if (_isFile) Thread.Sleep((int)(1000 / _fileFps));       // play files at real speed, like a live camera
             }
         }
         catch { _faulted = true; }
