@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Threading.Channels;
+using AIManagement.Api.Controllers;
 using Microsoft.Extensions.Options;
 using OpenCvSharp;
 
@@ -57,12 +58,12 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
     private Task? _frameSend;                                   // previous frame still being sent? then drop the next one
 
     private readonly TrafficUploadService _uploads;
-
+    private readonly string _contentRoot;
     public TrafficProcessingService(ITrafficBroadcaster broadcaster, PlateModelsService plateModels, TrafficRecordingService recorder,
-        TrafficUploadService uploads, IOptions<TrafficOptions> options, ILogger<TrafficProcessingService> log)
+        TrafficUploadService uploads, IOptions<TrafficOptions> options, ILogger<TrafficProcessingService> log, IWebHostEnvironment env)
     {
         _broadcaster = broadcaster; _plateModels = plateModels; _recorder = recorder; _uploads = uploads;
-        _opt = options.Value; _log = log;
+        _opt = options.Value; _log = log; _contentRoot = env.ContentRootPath;
     }
 
     // ============================================================ control API (called by the controller)
@@ -143,11 +144,19 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
                    "copy the configs and models folders there.";
 
         string? lanes = null, speed = null;
-        if (req.DetectLanes && (lanes = ResolveCalibration(req.LanesFile)) is null)
-            return "LanesFile is required (a file name inside the configs folder) and must exist.";
-        if (req.DetectSpeed && (speed = ResolveCalibration(req.SpeedFile)) is null)
-            return "SpeedFile is required (a file name inside the configs folder) and must exist.";
-    session = new Session(Guid.NewGuid().ToString("N")[..8], src, req.DetectLanes, req.DetectSpeed, req.ReadPlates,
+        if (req.DetectLanes &&
+    (lanes = TrafficCalibrationController.PathFor(
+        _contentRoot, "lane", req.LanesFile)) is null)
+        {
+            return "LanesFile is required (a file name inside services/traffic/Calibration/lane) and must exist.";
+        }
+        if (req.DetectSpeed &&
+     (speed = TrafficCalibrationController.PathFor(
+         _contentRoot, "speed", req.SpeedFile)) is null)
+        {
+            return "SpeedFile is required (a file name inside services/traffic/Calibration/speed) and must exist.";
+        }
+        session = new Session(Guid.NewGuid().ToString("N")[..8], src, req.DetectLanes, req.DetectSpeed, req.ReadPlates,
         lanes, speed, string.IsNullOrWhiteSpace(req.OcrProfile) ? null : req.OcrProfile.Trim(),
         req.PlatesOnlyOnViolation, req.SpeedLimitKmh, req.Confidence, req.SaveVideo,
         req.HideLaneColors, req.HideSpeedZone, req.HideVehiclesOutsideLanes, req.HidePlates); return null;
@@ -158,7 +167,18 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
     private static string? ResolveCalibration(string? name)
     {
         if (string.IsNullOrWhiteSpace(name)) return null;
-        var path = Path.Combine("configs", Path.GetFileName(name.Trim()));
+
+        var calibrationDirectory = Path.Combine(
+            AppContext.BaseDirectory,
+            "Traffic",
+            "Calibrations"
+        );
+
+        var path = Path.Combine(
+            calibrationDirectory,
+            Path.GetFileName(name.Trim())
+        );
+
         return File.Exists(path) ? path : null;
     }
 

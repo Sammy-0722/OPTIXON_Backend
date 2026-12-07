@@ -54,6 +54,14 @@ public class PhoneDetectionController : ControllerBase
             var held = analysis.Phones.Where(u => u.Status != PhoneStatus.NotInHand).ToList();
             var annotated = _phones.Annotate(mat, held.Select(u => u.Phone).ToList());
 
+            // Save a snapshot so this detection shows up on the dashboard
+            SavedSnapshot? saved = null;
+            if (held.Count > 0)
+            {
+                saved = await _snapshots.SaveAsync(
+                    annotated, null, $"{Request.Scheme}://{Request.Host}", cancellationToken);
+            }
+
             return Ok(new
             {
                 message = "Phone detection completed.",
@@ -69,7 +77,8 @@ public class PhoneDetectionController : ControllerBase
                     status = u.Status.ToString(),
                     personIndex = u.PersonIndex
                 }),
-                imageBase64 = Convert.ToBase64String(annotated)
+                imageBase64 = Convert.ToBase64String(annotated),
+                snapshot = saved == null ? null : new { fileName = saved.FileName, url = saved.Url }
             });
         }
         catch (InvalidOperationException ex)
@@ -77,10 +86,6 @@ public class PhoneDetectionController : ControllerBase
             return BadRequest(new { message = "Phone detection failed.", error = ex.Message });
         }
     }
-
-    // ---------------------------------------------------------------
-    // DETECT PHONES IN A VIDEO
-    // ---------------------------------------------------------------
 
     // ---------------------------------------------------------------
     // DETECT PHONES IN A VIDEO

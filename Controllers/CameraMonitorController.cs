@@ -1,6 +1,5 @@
 ﻿using AIManagement.Api.services;
 using Microsoft.AspNetCore.Mvc;
-using OpenCvSharp;
 
 namespace AIManagement.Api.Controllers;
 
@@ -8,7 +7,13 @@ namespace AIManagement.Api.Controllers;
 [Route("api/[controller]")]
 public class CameraMonitorController : ControllerBase
 {
-    public record CameraDto(string Id, string Name, string Location, string Url, List<string>? Modules);
+    public record CameraDto(
+        string Id,
+        string Name,
+        string Location,
+        string Url,
+        List<string>? Modules,
+        TrafficSettings? Traffic);
 
     private readonly CameraStore _store;
     private readonly CameraMonitor _monitor;
@@ -31,14 +36,20 @@ public class CameraMonitorController : ControllerBase
         var records = cameras
             .Where(c => Uri.TryCreate(c.Url, UriKind.Absolute, out var u) &&
                         (u.Scheme == "http" || u.Scheme == "https" || u.Scheme == "rtsp"))
-            .Select(c => new CameraRecord
+            .Select(c =>
             {
-                Id = c.Id,
-                TenantId = tenantId,
-                Name = c.Name,
-                Location = c.Location,
-                Url = c.Url,
-                Modules = c.Modules ?? new()
+                var modules = c.Modules ?? new();
+                return new CameraRecord
+                {
+                    Id = c.Id,
+                    TenantId = tenantId,
+                    Name = c.Name,
+                    Location = c.Location,
+                    Url = c.Url,
+                    Modules = modules,
+                    // only keep traffic settings when the module is ticked
+                    Traffic = modules.Contains("traffic") ? (c.Traffic ?? new TrafficSettings()) : null
+                };
             })
             .ToList();
 
@@ -51,7 +62,8 @@ public class CameraMonitorController : ControllerBase
     public IActionResult Status() => Ok(_monitor.States.Values);
 
 
-    // Includes "shots": the list of best snapshots (one per person), newest first
+    // Includes "shots" (best snapshots, newest first) and the traffic fields
+    // (trafficError, trafficVehicles, trafficStats, trafficEvents)
     [HttpGet("{id}/state")]
     public IActionResult State(string id) =>
         _monitor.States.TryGetValue(id, out var s) ? Ok(s) : NotFound();
@@ -65,7 +77,8 @@ public class CameraMonitorController : ControllerBase
         return jpeg != null ? File(jpeg, "image/jpeg") : NotFound();
     }
 
-    // Smooth video: fresh frames from StreamHub, with the worker's latest boxes drawn on top
+    // Smooth video: fresh frames from StreamHub, with the worker's latest results painted on top
+    // (traffic lanes / zone / vehicles / plates with the hide flags applied, then face / phone boxes)
     [HttpGet("{id}/video")]
     public async Task Video(string id, CancellationToken ct)
     {
@@ -80,13 +93,8 @@ public class CameraMonitorController : ControllerBase
                 var (jpeg, _) = await _hub.GetFrameAsync(cam.Url);
                 if (jpeg != null)
                 {
-                    var overlay = _monitor.States.TryGetValue(id, out var s) ? s.Overlay : null;
-                    if (overlay != null && (DateTime.UtcNow - overlay.At).TotalSeconds <= 1.5)
-                    {
-                        using var frame = Cv2.ImDecode(jpeg, ImreadModes.Color);
-                        OverlayPainter.Draw(frame, overlay);
-                        jpeg = frame.ToBytes(".jpg");
-                    }
+                    if (_monitor.States.TryGetValue(id, out var s))
+                        jpeg = s.Annotate(jpeg);
 
                     await Response.WriteAsync(
                         $"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {jpeg.Length}\r\n\r\n", ct);

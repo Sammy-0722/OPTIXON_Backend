@@ -1,5 +1,8 @@
 ﻿using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text.Json;
 using System.Text.Json.Serialization;
+using AIManagement.Api.Controllers;
 using AIManagement.Api.Repositories;
 using AIManagement.Api.Services;
 using OpenCvSharp;
@@ -27,8 +30,15 @@ public sealed class BestShot
 // What the browser gets inside /state (no image bytes)
 public sealed record ShotInfo(string Key, string Name, bool Phone, int Version, DateTime FirstAt, DateTime UpdatedAt);
 
+// The latest traffic result plus the engine that knows how to paint it (never serialized)
+public sealed record TrafficDrawData(LiveTrafficEngine Engine, OverlayFrame Data, DateTime At);
+
 public sealed class CameraState
 {
+    private const double OverlayMaxAgeS = 1.5;          // face / phone boxes
+    private const double TrafficOverlayMaxAgeS = 2.0;   // traffic result (plate OCR can make a frame slower)
+    private const int MaxTrafficEvents = 50;
+
     public string CameraId { get; init; } = "";
     public string Status { get; set; } = "starting";   // starting | online | offline | error
     public string? Error { get; set; }
@@ -39,6 +49,53 @@ public sealed class CameraState
     public List<PersonRow> People { get; set; } = new();
     [JsonIgnore] public CameraOverlay? Overlay { get; set; }
     public double HeldSeconds { get; set; }
+
+    // ---- traffic management ----
+    public string? TrafficError { get; set; }
+    public IReadOnlyList<LiveVehicle> TrafficVehicles { get; set; } = Array.Empty<LiveVehicle>();
+    public EngineStats? TrafficStats { get; set; }
+    public List<LiveEvent> TrafficEvents { get; private set; } = new();   // newest first
+    [JsonIgnore] public TrafficDrawData? TrafficDraw { get; set; }
+
+    private readonly object _eventLock = new();
+
+    // A new event goes on top; an update (higher peak speed) replaces the detail of the existing row
+    public void AddTrafficEvents(IEnumerable<LiveEvent> events)
+    {
+        lock (_eventLock)
+        {
+            var list = TrafficEvents.ToList();
+            foreach (var e in events)
+            {
+                if (e.IsUpdate)
+                {
+                    var i = list.FindIndex(x => x.Id == e.Id);
+                    if (i >= 0) { list[i] = list[i] with { Detail = e.Detail, Ts = e.Ts }; continue; }
+                }
+                list.Insert(0, e);
+            }
+            TrafficEvents = list.Take(MaxTrafficEvents).ToList();   // swapped as a whole, so /state never reads a half-edited list
+        }
+    }
+
+    // Paints everything the server found onto a fresh frame: traffic first, then face / phone boxes on top.
+    // Returns the same bytes untouched when nothing is current.
+    public byte[] Annotate(byte[] jpeg)
+    {
+        var now = DateTime.UtcNow;
+        var faceOrPhone = Overlay;
+        var traffic = TrafficDraw;
+        var drawBoxes = faceOrPhone != null && (now - faceOrPhone.At).TotalSeconds <= OverlayMaxAgeS;
+        var drawTraffic = traffic != null && (now - traffic.At).TotalSeconds <= TrafficOverlayMaxAgeS;
+        if (!drawBoxes && !drawTraffic) return jpeg;
+
+        using var frame = Cv2.ImDecode(jpeg, ImreadModes.Color);
+        if (frame.Empty()) return jpeg;
+
+        if (drawTraffic) traffic!.Engine.Draw(frame, traffic.Data);
+        if (drawBoxes) OverlayPainter.Draw(frame, faceOrPhone!);
+        return frame.ToBytes(".jpg");
+    }
 
     // ---- best snapshot per person ----
     private const int MaxShots = 30;
@@ -109,6 +166,10 @@ public sealed class CameraMonitor : BackgroundService
     private const double ClearAfterSeconds = 3;    // phone gone this long = reset the timer
     private const float FaceSimilarityThreshold = 0.40f;   // same as RecognizeStream
 
+    // Traffic needs more frames per second than faces: tracking, lane-change confirmation and speed
+    // are all measured over time. This is the target rate; if one frame takes longer, it runs slower.
+    private const double TrafficFps = 5;
+
     // One face inference at a time across all cameras (DirectML)
     private static readonly SemaphoreSlim FaceGate = new(1, 1);
 
@@ -121,7 +182,10 @@ public sealed class CameraMonitor : BackgroundService
     private readonly FaceRepository _faceRepo;
     private readonly StickyIdentityService _sticky;
     private readonly SnapshotService _faceSnapshots;
+    private readonly PlateModelsService _plateModelsService;
     private readonly string _baseUrl;
+    private readonly string _contentRoot;
+    private readonly string? _calibrationFolder;   // appsettings: Traffic:CalibrationFolder (optional)
 
     private readonly ConcurrentDictionary<string, (string Signature, CancellationTokenSource Cts)> _running = new();
     public ConcurrentDictionary<string, CameraState> States { get; } = new();
@@ -129,11 +193,38 @@ public sealed class CameraMonitor : BackgroundService
     public CameraMonitor(
         CameraStore store, StreamHub hub, PhoneUseService phoneUse, PhoneDetectionService phones,
         PhoneSnapshotService snapshots, FaceInferenceService faceInference, FaceRepository faceRepo,
-        StickyIdentityService sticky, SnapshotService faceSnapshots, IConfiguration config)
+        StickyIdentityService sticky, SnapshotService faceSnapshots, PlateModelsService plateModelsService,
+        IWebHostEnvironment env, IConfiguration config)
     {
         _store = store; _hub = hub; _phoneUse = phoneUse; _phones = phones; _snapshots = snapshots;
         _faceInference = faceInference; _faceRepo = faceRepo; _sticky = sticky; _faceSnapshots = faceSnapshots;
+        _plateModelsService = plateModelsService;
+        _contentRoot = env.ContentRootPath;
+        _calibrationFolder = config["Traffic:CalibrationFolder"];
         _baseUrl = config["PublicBaseUrl"] ?? "https://localhost:7112";
+    }
+
+    // A NEW config for every engine: the engine writes this camera's speed limit etc. into it.
+    // Same file PlateModelsService reads.
+    private AutonoxConfig NewTrafficConfig() => AutonoxConfig.Load("configs/default.yaml");
+
+    // The shared plate detector + reader (the engine does not dispose them).
+    // "" = PlateModelsService keeps the OCR profile that configs/default.yaml already selects
+    private const string DefaultPlateProfile = "";
+
+    // The page's "Plate format" is an OCR profile (a key of plates.ocr_profiles in default.yaml).
+    // "auto" (or empty) -> the yaml default; if a named profile fails to load, the default is used (logged).
+    private PlateModels GetPlateModels(string? plateFormat)
+    {
+        if (string.IsNullOrWhiteSpace(plateFormat) || plateFormat.Equals("auto", StringComparison.OrdinalIgnoreCase))
+            return _plateModelsService.Get(DefaultPlateProfile);
+
+        try { return _plateModelsService.Get(plateFormat); }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[traffic] plate profile \"{plateFormat}\" not available ({ex.Message}); using \"{DefaultPlateProfile}\"");
+            return _plateModelsService.Get(DefaultPlateProfile);
+        }
     }
 
     // Every 5 seconds: start workers for new cameras, restart changed ones, stop removed ones
@@ -160,16 +251,24 @@ public sealed class CameraMonitor : BackgroundService
 
         foreach (var cam in wanted.Values)
         {
-            var signature = cam.Url + "|" + string.Join(",", cam.Modules.OrderBy(m => m));
+            var useTraffic = cam.Modules.Contains("traffic") && cam.Traffic != null;
+
+            // any change to the traffic settings (mode, files, limit, confidence, hide flags...) restarts the worker
+            var signature = cam.Url + "|" + string.Join(",", cam.Modules.OrderBy(m => m))
+                            + (useTraffic ? "|" + JsonSerializer.Serialize(cam.Traffic) : "");
             if (_running.TryGetValue(cam.Id, out var current))
             {
                 if (current.Signature == signature) continue;
-                Stop(cam.Id);                          // url or modules changed: restart
+                Stop(cam.Id);                          // url, modules or traffic settings changed: restart
             }
 
             var cts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
             _running[cam.Id] = (signature, cts);
-            _ = Task.Run(() => RunCamera(cam, cts.Token));
+
+            if (cam.Modules.Contains("face") || cam.Modules.Contains("phone"))
+                _ = Task.Run(() => RunCamera(cam, cts.Token));
+            if (useTraffic)
+                _ = Task.Run(() => RunTraffic(cam, cts.Token));
         }
     }
 
@@ -191,6 +290,116 @@ public sealed class CameraMonitor : BackgroundService
         await FaceGate.WaitAsync(ct);
         try { return (await _faceInference.AnalyzeFacesAsync(jpeg, ct)).ToList(); }
         finally { FaceGate.Release(); }
+    }
+
+    // =====================================================================================
+    // TRAFFIC: its own loop per camera, so face / phone keep their 2 fps rhythm untouched.
+    // It stores the latest result; the /video endpoint paints it on fresh frames (CameraState.Annotate).
+    // =====================================================================================
+    private async Task RunTraffic(CameraRecord cam, CancellationToken ct)
+    {
+        var state = States.GetOrAdd(cam.Id, id => new CameraState { CameraId = id });
+        var t = cam.Traffic ?? new TrafficSettings();
+        var mode = (t.Mode ?? "lane").ToLowerInvariant();
+        var doLane = mode is "lane" or "full";
+        var doSpeed = mode is "speed" or "full";
+        var hasOtherModules = cam.Modules.Contains("face") || cam.Modules.Contains("phone");
+
+        while (!ct.IsCancellationRequested)
+        {
+            LiveTrafficEngine? engine = null;
+            try
+            {
+                // calibration files are looked up again on every (re)start, so uploading a missing one fixes it within seconds
+                var lanes = doLane ? TrafficCalibrationController.PathFor(_contentRoot, "lane", t.LaneCalibration, _calibrationFolder) : null;
+                var speed = doSpeed ? TrafficCalibrationController.PathFor(_contentRoot, "speed", t.SpeedCalibration, _calibrationFolder) : null;
+                if (doLane && lanes == null)
+                    throw new FileNotFoundException($"Lane calibration file \"{t.LaneCalibration}\" was not found. Press Rescan on the camera form, or check the calibration folder.");
+                if (doSpeed && speed == null)
+                    throw new FileNotFoundException($"Speed calibration file \"{t.SpeedCalibration}\" was not found. Press Rescan on the camera form, or check the calibration folder.");
+
+                var options = new LiveTrafficOptions
+                {
+                    DoLane = doLane,
+                    DoSpeed = doSpeed,
+                    DoPlates = true,
+                    LanesPath = lanes,
+                    SpeedPath = speed,
+                    HideLaneColors = t.HideLaneColors,
+                    HideSpeedZone = t.HideSpeedZone,
+                    HideOutside = t.HideOutsideLanes,
+                    HidePlates = t.HidePlates,
+                    Confidence = t.Confidence,
+                    SpeedLimitKmh = t.SpeedLimit,
+                };
+
+                var clock = Stopwatch.StartNew();
+                var periodMs = 1000.0 / TrafficFps;
+                var fps = TrafficFps;      // measured, smoothed
+                int width = 0, height = 0, idx = 0;
+
+                while (!ct.IsCancellationRequested)
+                {
+                    var loopStart = clock.Elapsed.TotalMilliseconds;
+
+                    var (jpeg, error) = await _hub.GetFrameAsync(cam.Url);
+                    if (jpeg == null)
+                    {
+                        state.TrafficDraw = null;
+                        state.TrafficError = error ?? "No frame from the camera.";
+                        if (!hasOtherModules) { state.Status = "offline"; state.Error = error; }
+                        await Task.Delay(3000, ct);
+                        continue;
+                    }
+
+                    using var frame = Cv2.ImDecode(jpeg, ImreadModes.Color);
+                    if (frame.Empty()) { await Task.Delay(200, ct); continue; }
+
+                    if (engine == null)
+                    {
+                        engine = new LiveTrafficEngine(NewTrafficConfig(), options, GetPlateModels(t.PlateFormat));
+                        width = frame.Width; height = frame.Height;
+                        // clone: the engine may keep the reference frame, and this loop disposes its own frame
+                        engine.Initialize(width, height, TrafficFps, frame.Clone());
+                    }
+                    else if (frame.Width != width || frame.Height != height)
+                    {
+                        throw new InvalidOperationException("The stream size changed; restarting traffic analysis.");
+                    }
+
+                    // draw: false -> the frame stays clean; the viewer paints the result on fresh frames
+                    var result = engine.Process(frame, idx++, clock.Elapsed.TotalSeconds, draw: false);
+
+                    state.TrafficVehicles = result.Vehicles;
+                    state.TrafficStats = engine.Stats(fps);
+                    if (result.NewEvents.Count > 0) state.AddTrafficEvents(result.NewEvents);
+                    state.TrafficDraw = new TrafficDrawData(engine, result.Overlay, DateTime.UtcNow);
+                    state.TrafficError = null;
+                    if (!hasOtherModules)
+                    {
+                        state.Status = "online"; state.Error = null; state.LastFrameAt = DateTime.UtcNow;
+                    }
+
+                    var workMs = clock.Elapsed.TotalMilliseconds - loopStart;
+                    fps = fps * 0.8 + (1000.0 / Math.Max(1.0, workMs)) * 0.2;
+                    var waitMs = periodMs - workMs;
+                    if (waitMs > 1) await Task.Delay((int)waitMs, ct);
+                }
+            }
+            catch (OperationCanceledException) { break; }
+            catch (Exception ex)
+            {
+                state.TrafficError = ex.Message;
+                Console.WriteLine($"[monitor] traffic {cam.Name}: {ex.Message}");
+            }
+            finally
+            {
+                state.TrafficDraw = null;
+                engine?.Dispose();
+            }
+
+            try { await Task.Delay(5000, ct); } catch (OperationCanceledException) { break; }
+        }
     }
 
     private async Task RunCamera(CameraRecord cam, CancellationToken ct)

@@ -1,3 +1,4 @@
+using System.Reflection;
 using OpenCvSharp;
 
 
@@ -19,6 +20,12 @@ public sealed class LiveTrafficOptions
     public bool HideSpeedZone { get; init; }
     public bool HideOutside { get; init; }
     public bool HidePlates { get; init; }
+
+    // ---- per-camera overrides from the Cameras page (null = keep the value from default.yaml) ----
+    /// <summary>Vehicle detection confidence threshold.</summary>
+    public double? Confidence { get; init; }
+    /// <summary>Speed limit in km/h.</summary>
+    public double? SpeedLimitKmh { get; init; }
 }
 
 /// <summary>One tracked vehicle in the current frame: exactly what the React side needs.</summary>
@@ -33,9 +40,11 @@ public sealed record LiveFrameResult(OverlayFrame Overlay, IReadOnlyList<LiveVeh
 
 /// <summary>
 /// Push-style version of AutonoxEngine for endless live streams: call Initialize() once with the first
-/// frame, then Process() for each frame. Process() draws the overlay INTO the frame you pass in.
-/// Not thread-safe: use it from one thread. Memory stays flat: nothing per-frame is stored and
-/// vehicles not seen for ForgetAfterS seconds are dropped.
+/// frame, then Process() for each frame. Process() draws the overlay INTO the frame you pass in
+/// (or pass draw: false and call Draw() later on any frame, e.g. a fresher one for smooth video).
+/// Not thread-safe: use Initialize/Process from one thread. Draw() only reads settings that never
+/// change after Initialize(), so it can be called from other threads.
+/// Memory stays flat: nothing per-frame is stored and vehicles not seen for ForgetAfterS seconds are dropped.
 /// </summary>
 public sealed class LiveTrafficEngine : IDisposable
 {
@@ -78,7 +87,53 @@ public sealed class LiveTrafficEngine : IDisposable
         if (opt.DoSpeed && string.IsNullOrEmpty(opt.SpeedPath)) throw new ArgumentException("Speed detection needs a speed calibration file.");
         if (opt.DoPlates && plateModels is null) throw new ArgumentException("Plate reading needs plate models.");
         if (!string.IsNullOrEmpty(opt.SpeedPath)) _cfg.Speed.Calibration = opt.SpeedPath;
+
+        // Per-camera overrides. NOTE: they change the config object you pass in, so give every engine its own AutonoxConfig.
+        // The property name is looked up by name; the console shows what was applied (or "NO MATCHING SETTING").
+        // (The plate format is not here: it is an OCR profile, chosen when the plate models are loaded.)
+        if (opt.DoSpeed && opt.SpeedLimitKmh is { } limit)
+            TrySet(_cfg.Speed, limit, "speed limit", "LimitKmh", "SpeedLimitKmh", "LimitKph", "SpeedLimit", "Limit");
     }
+
+    /// <summary>Sets a property or field by name (first name that exists wins). Returns false if none matched.</summary>
+    private static bool TrySet(object? target, object value, string label, params string[] names)
+    {
+        if (target is null) return false;
+        var type = target.GetType();
+        const BindingFlags flags = BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase;
+        try
+        {
+            foreach (var name in names)
+            {
+                var prop = type.GetProperty(name, flags);
+                if (prop is { CanWrite: true })
+                {
+                    var t = Nullable.GetUnderlyingType(prop.PropertyType) ?? prop.PropertyType;
+                    prop.SetValue(target, Convert.ChangeType(value, t));
+                    Console.WriteLine($"[traffic] {label} = {value} ({type.Name}.{prop.Name})");
+                    return true;
+                }
+                var field = type.GetField(name, flags);
+                if (field is { IsInitOnly: false })
+                {
+                    var t = Nullable.GetUnderlyingType(field.FieldType) ?? field.FieldType;
+                    field.SetValue(target, Convert.ChangeType(value, t));
+                    Console.WriteLine($"[traffic] {label} = {value} ({type.Name}.{field.Name})");
+                    return true;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[traffic] {label}: could not set ({ex.Message})");
+            return false;
+        }
+        Console.WriteLine($"[traffic] {label}: NO MATCHING SETTING in {type.Name} (tried {string.Join(", ", names)})");
+        return false;
+    }
+
+    private static T Pick<T>(double? over, T fallback) where T : struct =>
+        over is { } v ? (T)Convert.ChangeType(v, typeof(T)) : fallback;
 
     /// <param name="fps">Rate at which you will call Process(): lane-change confirmation counts frames, so it must match.</param>
     /// <param name="refFrame">First frame of the stream: the camera-motion reference.</param>
@@ -90,22 +145,24 @@ public sealed class LiveTrafficEngine : IDisposable
         _style = Display.GetLabelStyle(width, height);
         _opts = Overlay.OptsFromCfg(ParseOverlay(cfg.Overlay));
         // page switches override default.yaml. A key containing "hide" means true = hide; otherwise true = show.
-        void Apply(string label, bool hide, params string[] words)
+        static bool Has(string key, string word) => key.Contains(word, StringComparison.OrdinalIgnoreCase);
+        void Apply(string label, bool hide, Func<string, bool> match)
         {
-            var hit = _opts.Keys.Where(k => words.All(w => k.Contains(w, StringComparison.OrdinalIgnoreCase))).ToList();
+            var hit = _opts.Keys.Where(match).ToList();
             foreach (var k in hit)
-                _opts[k] = k.Contains("hide", StringComparison.OrdinalIgnoreCase) ? hide : !hide;
+                _opts[k] = Has(k, "hide") ? hide : !hide;
             Console.WriteLine($"[overlay] {label}: " + (hit.Count == 0 ? "NO MATCHING KEY" : string.Join(", ", hit)));
         }
-        Apply("lane colors", _opt.HideLaneColors, "lane");
-        Apply("speed zone", _opt.HideSpeedZone, "zone");
-        Apply("vehicles outside lanes", _opt.HideOutside, "outside");
-        Apply("plates", _opt.HidePlates, "plate");
+        // "outside lanes" keys also contain the word "lane", so lane colors must leave them alone
+        Apply("lane colors", _opt.HideLaneColors, k => Has(k, "lane") && !Has(k, "outside"));
+        Apply("speed zone", _opt.HideSpeedZone, k => Has(k, "zone"));
+        Apply("vehicles outside lanes", _opt.HideOutside, k => Has(k, "outside"));
+        Apply("plates", _opt.HidePlates, k => Has(k, "plate"));
         Console.WriteLine("[overlay] all keys: " + string.Join(", ", _opts.Select(kv => $"{kv.Key}={kv.Value}")));
 
         _detector = new VehicleDetector(new DetectorSettings(
             ModelPaths.Resolve(cfg.Detector.Model, "Export it with:  yolo export model=yolo11n.pt format=onnx imgsz=" + cfg.Detector.ImgSz),
-            cfg.Detector.Conf, cfg.Detector.Classes, cfg.Detector.ImgSz));
+            Pick(_opt.Confidence, cfg.Detector.Conf), cfg.Detector.Classes, cfg.Detector.ImgSz));
 
         if (_opt.DoLane)
         {
@@ -123,10 +180,14 @@ public sealed class LiveTrafficEngine : IDisposable
 
     public EngineStats Stats(double processingFps) => new()
     {
-        VehiclesNow = _vehiclesNow, Unique = _uniqueTotal,
-        LaneEvents = _laneCount, SpeedEvents = _speedCount, Plates = _confirmedTotal,
+        VehiclesNow = _vehiclesNow,
+        Unique = _uniqueTotal,
+        LaneEvents = _laneCount,
+        SpeedEvents = _speedCount,
+        Plates = _confirmedTotal,
         AvgSpeed = _speedsNow.Count > 0 ? _speedsNow.Average() : null,
-        Fps = processingFps, Progress = null,
+        Fps = processingFps,
+        Progress = null,
     };
 
     private static Dictionary<string, bool>? ParseOverlay(Dictionary<string, object>? d) =>
@@ -142,8 +203,21 @@ public sealed class LiveTrafficEngine : IDisposable
         return buf.Length > 0 ? Convert.ToBase64String(buf) : "";
     }
 
-    /// <summary>Analyse one frame. The overlay is drawn into <paramref name="frame"/> (so it becomes the annotated frame).</summary>
-    public LiveFrameResult Process(Mat frame, int idx, double ts)
+    /// <summary>
+    /// Draws a result's overlay (lanes, speed zone, boxes, plates, with the hide switches applied) onto any frame
+    /// of the same size. Lets a viewer paint the latest result on fresh frames for smooth video.
+    /// </summary>
+    public void Draw(Mat frame, OverlayFrame data)
+    {
+        if (!_ready) return;
+        Overlay.DrawFrame(frame, data, _opts, _style);
+    }
+
+    /// <summary>
+    /// Analyse one frame. With draw = true (default) the overlay is drawn into <paramref name="frame"/>;
+    /// with draw = false the frame is left untouched and you can call Draw() yourself.
+    /// </summary>
+    public LiveFrameResult Process(Mat frame, int idx, double ts, bool draw = true)
     {
         if (!_ready) throw new InvalidOperationException("Call Initialize() first.");
         var pcfg = _cfg.Plates;
@@ -276,7 +350,8 @@ public sealed class LiveTrafficEngine : IDisposable
                     plate = new PlateOverlay
                     {
                         Box = new[] { x1 + (int)(rel.X1 * vw), y1 + (int)(rel.Y1 * vh), x1 + (int)(rel.X2 * vw), y1 + (int)(rel.Y2 * vh) },
-                        Text = st.Plate!, Ok = st.Status == PlateStatus.Confirmed,
+                        Text = st.Plate!,
+                        Ok = st.Status == PlateStatus.Confirmed,
                     };
                 }
             }
@@ -284,8 +359,15 @@ public sealed class LiveTrafficEngine : IDisposable
             bool hot = _flagged.TryGetValue(tid, out var fl) && fl >= idx;
             data.Veh.Add(new VehicleOverlay
             {
-                Tid = tid, Bbox = new[] { x1, y1, x2, y2 }, Inside = inside, Lane = name, Why = why, Hot = hot,
-                Spd = spd is null ? null : PyMath.Round(spd.Value, 1), Over = over, Plate = plate,
+                Tid = tid,
+                Bbox = new[] { x1, y1, x2, y2 },
+                Inside = inside,
+                Lane = name,
+                Why = why,
+                Hot = hot,
+                Spd = spd is null ? null : PyMath.Round(spd.Value, 1),
+                Over = over,
+                Plate = plate,
             });
             _state.TryGetValue(tid, out var stNow);
             vehicles.Add(new LiveVehicle(tid, new[] { x1, y1, x2, y2 },
@@ -294,7 +376,7 @@ public sealed class LiveTrafficEngine : IDisposable
                 stNow?.Status is { Length: > 0 } s2 ? s2 : "NONE", inside));
         }
 
-        Overlay.DrawFrame(frame, data, _opts, _style);
+        if (draw) Overlay.DrawFrame(frame, data, _opts, _style);
         _lcd?.Cleanup(idx);
         _sest?.Cleanup(ts);
         if (++_framesSincePrune >= 100) { _framesSincePrune = 0; Prune(ts); }

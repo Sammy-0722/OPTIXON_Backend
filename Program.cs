@@ -43,6 +43,7 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<TrafficProcessingS
 builder.Services.AddSingleton<TrafficRecordingService>();
 builder.Services.AddSingleton<TrafficUploadService>();
 builder.Services.AddSingleton<TrafficRenderService>();
+builder.Services.AddSingleton<TrafficHourlyTracker>();
 
 // Cameras
 builder.Services.AddSingleton<CameraStore>();

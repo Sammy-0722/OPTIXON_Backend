@@ -2,13 +2,16 @@
 
 namespace AIManagement.Api.services;
 
+using AIManagement.Api.Controllers;
+
 public sealed class CameraRecord
 {
     public string Id { get; set; } = "";
     public string TenantId { get; set; } = "default";
     public string Name { get; set; } = "";
     public string Location { get; set; } = "";
-    public string Url { get; set; } = "";          // full link, login included (temporary)
+    public string Url { get; set; } = "";
+    public TrafficSettings? Traffic { get; set; }// full link, login included (temporary)
     public List<string> Modules { get; set; } = new();
 }
 
