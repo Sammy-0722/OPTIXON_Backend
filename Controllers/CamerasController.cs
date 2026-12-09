@@ -10,12 +10,20 @@ namespace AIManagement.Api.Controllers;
 [Route("api/[controller]")]
 public class CamerasController : ControllerBase
 {
-    private readonly StreamHub _streamHub;
+    private const string Tenant = "default";   // later: read from the JWT
 
-    public CamerasController(StreamHub streamHub)
+    private readonly StreamHub _streamHub;
+    private readonly CameraStore _store;
+
+    public CamerasController(StreamHub streamHub, CameraStore store)
     {
         _streamHub = streamHub;
+        _store = store;
     }
+
+    // NEW: the saved cameras, so the wizard can load them from the server on refresh
+    [HttpGet]
+    public IActionResult List() => Ok(_store.ForTenant(Tenant));
 
     // Force = true when a person pressed a button, false for automatic checks (they respect the pause)
     public record TestRequest(string Url, bool Force = true);

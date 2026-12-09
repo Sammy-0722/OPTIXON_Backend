@@ -37,6 +37,12 @@ public sealed class CameraStore
         lock (_lock) return _cameras.ToList();
     }
 
+    // NEW: only one company's cameras
+    public List<CameraRecord> ForTenant(string tenantId)
+    {
+        lock (_lock) return _cameras.Where(c => c.TenantId == tenantId).ToList();
+    }
+
     public void ReplaceForTenant(string tenantId, List<CameraRecord> incoming)
     {
         lock (_lock)

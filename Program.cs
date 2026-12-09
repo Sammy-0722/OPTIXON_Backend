@@ -12,7 +12,7 @@ builder.Services.AddControllers();
 builder.Services.AddOpenApi();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
-builder.Services.AddSignalR();                                   // NEW
+builder.Services.AddSignalR();
 
 // Face recognition
 builder.Services.AddSingleton<FaceInferenceService>();
@@ -35,8 +35,8 @@ builder.Services.AddSingleton<PhoneSnapshotService>();
 
 // Traffic (Autonox)
 builder.Services.Configure<TrafficOptions>(builder.Configuration.GetSection("Traffic"));
-builder.Services.AddSingleton<PlateModelsService>();                                  // replaces EngineFactory
-builder.Services.AddSingleton<ITrafficBroadcaster, SignalRTrafficBroadcaster>();      // NEW
+builder.Services.AddSingleton<PlateModelsService>();
+builder.Services.AddSingleton<ITrafficBroadcaster, SignalRTrafficBroadcaster>();
 builder.Services.AddSingleton<TrafficProcessingService>();
 builder.Services.AddSingleton<ITrafficProcessingService>(sp => sp.GetRequiredService<TrafficProcessingService>());
 builder.Services.AddHostedService(sp => sp.GetRequiredService<TrafficProcessingService>());
@@ -50,13 +50,14 @@ builder.Services.AddSingleton<CameraStore>();
 builder.Services.AddSingleton<CameraMonitor>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<CameraMonitor>());
 
+// Setup wizard
+builder.Services.AddSingleton<SetupStore>();
+
 builder.Services.AddCors(o => o.AddPolicy("web", p => p
     .WithOrigins("http://localhost:3000", "http://127.0.0.1:3000")
     .AllowAnyHeader()
     .AllowAnyMethod()
     .AllowCredentials()));
-// NEW: required by SignalR
-builder.Services.AddSignalR();
 
 var app = builder.Build();
 
@@ -79,6 +80,5 @@ app.UseAuthorization();
 
 app.MapControllers();
 app.MapHub<TrafficHub>("/hubs/traffic");
-
 
 app.Run();

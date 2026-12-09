@@ -1,0 +1,34 @@
+{
+  "default": {
+    "TenantId": "default",
+    "CurrentStep": 4,
+    "Activated": true,
+    "ActivatedAt": "2026-12-09T06:25:32.4182802Z",
+    "Company": {
+      "Name": "5g innovation",
+      "Industry": "Education",
+      "Size": "1-10",
+      "Country": "India",
+      "ContactName": "aarav",
+      "ContactEmail": "anshit@gmail.com",
+      "ContactPhone": ""
+    },
+    "Purchase": {
+      "Models": [
+        "phone"
+      ],
+      "Plan": "monthly",
+      "Paid": true,
+      "PaidAt": "2026-12-09T06:41:00.3994177Z",
+      "ExpiresAt": "2027-01-09T06:41:00.3994177Z"
+    },
+    "Alerts": {
+      "Emails": [
+        "anshit@gmail.com"
+      ],
+      "PhoneAlertSeconds": 20,
+      "NotifyOnUnknownFaces": true
+    },
+    "UpdatedAt": "2026-12-09T06:41:20.9766224Z"
+  }
+}

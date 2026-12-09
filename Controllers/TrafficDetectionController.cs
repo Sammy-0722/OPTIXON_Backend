@@ -1,9 +1,26 @@
 using AIManagement.Api.services;
 using Microsoft.AspNetCore.Mvc;
+using System.ComponentModel.DataAnnotations;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace AIManagement.Api.Controllers;
+
+/// <summary>Multipart body for POST /api/traffic-detection/upload. Form field name: "file".</summary>
+public sealed class TrafficUploadRequest
+{
+    /// <summary>The video to analyse.</summary>
+    [Required]
+    public IFormFile File { get; set; } = default!;
+}
+
+/// <summary>Multipart body for POST /api/traffic-detection/calibrations. Form field name: "file".</summary>
+public sealed class CalibrationUploadRequest
+{
+    /// <summary>A calibration .json file (max 1 MB).</summary>
+    [Required]
+    public IFormFile File { get; set; } = default!;
+}
 
 /// <summary>Start/stop the traffic analysis. Results arrive over SignalR (StreamHub), not in these responses.</summary>
 [ApiController]
@@ -49,11 +66,12 @@ public sealed class TrafficDetectionController : ControllerBase
 
     /// <summary>POST /api/traffic-detection/upload (multipart, field "file"). Returns an uploadId to pass to /start.</summary>
     [HttpPost("upload")]
+    [Consumes("multipart/form-data")]
     [RequestSizeLimit(MaxRequestBytes)]
     [RequestFormLimits(MultipartBodyLengthLimit = MaxRequestBytes)]
-    public async Task<IActionResult> Upload([FromForm] IFormFile file, CancellationToken ct)
+    public async Task<IActionResult> Upload([FromForm] TrafficUploadRequest request, CancellationToken ct)
     {
-        try { return Ok(await _uploads.SaveAsync(file, ct)); }
+        try { return Ok(await _uploads.SaveAsync(request.File, ct)); }
         catch (InvalidOperationException e) { return BadRequest(new { error = e.Message }); }
     }
 
@@ -118,7 +136,7 @@ public sealed class TrafficDetectionController : ControllerBase
                 .OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList()
             : new List<string>();
 
-        
+
         // "…lane…" files go to the lane list, "…speed…" to the speed list, anything else to both.
         var lanes = files.OrderByDescending(n => n.Contains("lane", StringComparison.OrdinalIgnoreCase)).ThenBy(n => n).ToList();
         var speed = files.OrderByDescending(n => n.Contains("speed", StringComparison.OrdinalIgnoreCase)).ThenBy(n => n).ToList();
@@ -127,9 +145,11 @@ public sealed class TrafficDetectionController : ControllerBase
 
     /// <summary>POST /api/traffic-detection/calibrations (multipart, field "file"): saves a calibration .json into configs.</summary>
     [HttpPost("calibrations")]
+    [Consumes("multipart/form-data")]
     [RequestSizeLimit(1_000_000)]
-    public async Task<IActionResult> UploadCalibration([FromForm] IFormFile file, CancellationToken ct)
+    public async Task<IActionResult> UploadCalibration([FromForm] CalibrationUploadRequest request, CancellationToken ct)
     {
+        var file = request.File;
         var name = Path.GetFileName(file.FileName ?? "");
         if (!Regex.IsMatch(name, @"^[A-Za-z0-9_.\-]{1,100}\.json$"))
             return BadRequest(new { error = "Use a .json file whose name has only letters, numbers, dots, dashes or underscores." });
