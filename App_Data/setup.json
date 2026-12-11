@@ -5,22 +5,27 @@
     "Activated": true,
     "ActivatedAt": "2026-12-09T06:25:32.4182802Z",
     "Company": {
-      "Name": "5g innovation",
-      "Industry": "Education",
+      "Name": "Thunderbolts",
+      "Industry": "Logistics",
       "Size": "1-10",
       "Country": "India",
-      "ContactName": "aarav",
-      "ContactEmail": "anshit@gmail.com",
+      "ContactName": "Richards",
+      "ContactEmail": "thunderbolts@gmail.com",
       "ContactPhone": ""
     },
     "Purchase": {
       "Models": [
-        "phone"
+        "phone",
+        "face",
+        "traffic"
       ],
       "Plan": "monthly",
       "Paid": true,
-      "PaidAt": "2026-12-09T06:41:00.3994177Z",
-      "ExpiresAt": "2027-01-09T06:41:00.3994177Z"
+      "PaidAt": "2026-12-09T11:21:37.2939751Z",
+      "ExpiresAt": "2027-01-09T11:21:37.2939751Z",
+      "PendingModels": [],
+      "ModelExpiresAt": {},
+      "Note": ""
     },
     "Alerts": {
       "Emails": [
@@ -29,6 +34,11 @@
       "PhoneAlertSeconds": 20,
       "NotifyOnUnknownFaces": true
     },
-    "UpdatedAt": "2026-12-09T06:41:20.9766224Z"
+    "EnabledModels": [
+      "phone",
+      "traffic",
+      "face"
+    ],
+    "UpdatedAt": "2026-12-11T04:05:29.8116968Z"
   }
 }

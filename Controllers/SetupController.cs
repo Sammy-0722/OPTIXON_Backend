@@ -30,12 +30,13 @@ public class SetupController : ControllerBase
         string Name, string? Industry, string? Size, string? Country,
         string? ContactName, string ContactEmail, string? ContactPhone);
 
-    public record PurchaseRequest(List<string> Models, string? Plan);
+    public record PurchaseRequest(List<string> Models, string? Plan, string? Note);
     public record AlertsRequest(List<string> Emails, int? PhoneAlertSeconds, bool? NotifyOnUnknownFaces);
     public record StepRequest(int Step);
+    public record EnabledModelsRequest(List<string>? EnabledModels);
 
     // ---------- read ----------
-    // The wizard calls this on load and after every save.
+    // The wizard and the dashboard call this on load and after every save.
     [HttpGet]
     public async Task<IActionResult> Get() => Ok(await BuildAsync());
 
@@ -73,6 +74,8 @@ public class SetupController : ControllerBase
     }
 
     // ---------- step 2: purchase ----------
+    // Before payment: replaces the selection (a changed selection cancels any earlier payment).
+    // After payment: the paid models stay active. Extra models become PendingModels until /purchase/pay.
     [HttpPut("purchase")]
     public async Task<IActionResult> SavePurchase([FromBody] PurchaseRequest r)
     {
@@ -85,10 +88,34 @@ public class SetupController : ControllerBase
         if (unknown.Count > 0)
             return BadRequest(new { message = $"Unknown model: {string.Join(", ", unknown)}." });
 
-        var plan = (r.Plan ?? "monthly").Trim().ToLowerInvariant();
+        var note = (r.Note ?? "").Trim();
+        if (note.Length > 500)
+            return BadRequest(new { message = "The note can be at most 500 characters." });
+
+        var current = _store.Get(Tenant);
+        var plan = (r.Plan ?? (current.Purchase.Paid ? current.Purchase.Plan : "monthly")).Trim().ToLowerInvariant();
         if (!KnownPlans.Contains(plan))
             return BadRequest(new { message = "Plan must be monthly or yearly." });
 
+        // ---- already paid: add-ons only, nothing that is active gets switched off ----
+        if (current.Purchase.Paid)
+        {
+            var dropped = current.Purchase.Models.Where(m => !models.Contains(m)).ToList();
+            if (dropped.Count > 0)
+                return BadRequest(new { message = $"You have already paid for {string.Join(", ", dropped)}. Paid models can't be removed here." });
+
+            if (plan != current.Purchase.Plan)
+                return BadRequest(new { message = $"New models use your current {current.Purchase.Plan} plan." });
+
+            _store.Update(Tenant, s =>
+            {
+                s.Purchase.PendingModels = models.Where(m => !s.Purchase.Models.Contains(m)).ToList();
+                s.Purchase.Note = note;
+            });
+            return Ok(await BuildAsync());
+        }
+
+        // ---- not paid yet (the wizard) ----
         _store.Update(Tenant, s =>
         {
             // Changing what is bought cancels an earlier payment
@@ -97,12 +124,18 @@ public class SetupController : ControllerBase
 
             s.Purchase.Models = models;
             s.Purchase.Plan = plan;
+            s.Purchase.Note = note;
+            s.Purchase.PendingModels = new();
+
+            // Never keep a model switched on that is no longer in the purchase
+            s.EnabledModels = s.EnabledModels.Where(models.Contains).ToList();
 
             if (changed)
             {
                 s.Purchase.Paid = false;
                 s.Purchase.PaidAt = null;
                 s.Purchase.ExpiresAt = null;
+                s.Purchase.ModelExpiresAt = new();
             }
         });
 
@@ -111,21 +144,78 @@ public class SetupController : ControllerBase
 
     // PLACEHOLDER: marks the purchase as paid. Replace the body with the real
     // payment check (gateway webhook or Super Admin approval) when it exists.
+    // First payment: pays the whole selection. Later: pays only the PendingModels (add-ons).
     [HttpPost("purchase/pay")]
     public async Task<IActionResult> Pay()
     {
-        var current = _store.Get(Tenant);
+        var current = _store.Get(Tenant).Purchase;
 
-        if (current.Purchase.Models.Count == 0)
+        if (current.Models.Count == 0)
             return BadRequest(new { message = "Select a model before paying." });
+
+        if (current.Paid && current.PendingModels.Count == 0)
+            return BadRequest(new { message = "Nothing to pay. Select additional models first." });
 
         _store.Update(Tenant, s =>
         {
+            var p = s.Purchase;
             var now = DateTime.UtcNow;
-            s.Purchase.Paid = true;
-            s.Purchase.PaidAt = now;
-            s.Purchase.ExpiresAt = s.Purchase.Plan == "yearly" ? now.AddYears(1) : now.AddMonths(1);
+            var until = p.Plan == "yearly" ? now.AddYears(1) : now.AddMonths(1);
+            List<string> paying;
+
+            if (p.Paid)
+            {
+                // Keep the expiry of models bought earlier (old files only had one shared date)
+                foreach (var m in p.Models)
+                    if (!p.ModelExpiresAt.ContainsKey(m) && p.ExpiresAt is DateTime old)
+                        p.ModelExpiresAt[m] = old;
+
+                paying = p.PendingModels.ToList();
+                var before = s.EnabledModels.Count == 0 ? p.Models.ToList() : s.EnabledModels.ToList();
+                p.Models = p.Models.Concat(paying).Distinct().ToList();
+                s.EnabledModels = before.Concat(paying).Distinct().ToList();   // new models start switched on
+            }
+            else
+            {
+                paying = p.Models.ToList();
+                p.Paid = true;
+                s.EnabledModels = paying.ToList();                              // a fresh payment switches everything on
+            }
+
+            foreach (var m in paying) p.ModelExpiresAt[m] = until;
+            p.PendingModels = new();
+            p.PaidAt = now;
+            p.ExpiresAt = p.ModelExpiresAt.Values.Min();
         });
+
+        return Ok(await BuildAsync());
+    }
+
+    // ---------- enable / disable purchased models ----------
+    // PUT /api/setup/models  { "enabledModels": ["face", "traffic"] }
+    // Only useful with 2+ purchased models, but a single model is accepted as long as it stays on.
+    [HttpPut("models")]
+    public async Task<IActionResult> SaveEnabledModels([FromBody] EnabledModelsRequest r)
+    {
+        var current = _store.Get(Tenant);
+
+        if (!current.Purchase.Paid)
+            return BadRequest(new { message = "Purchase and pay for a model first." });
+
+        var requested = (r.EnabledModels ?? new())
+            .Select(m => m.Trim().ToLowerInvariant())
+            .Where(m => m.Length > 0)
+            .Distinct()
+            .ToList();
+
+        if (requested.Count == 0)
+            return BadRequest(new { message = "Keep at least one model enabled." });
+
+        var notBought = requested.Where(m => !current.Purchase.Models.Contains(m)).ToList();
+        if (notBought.Count > 0)
+            return BadRequest(new { message = $"Not purchased: {string.Join(", ", notBought)}." });
+
+        _store.Update(Tenant, s => s.EnabledModels = requested);
 
         return Ok(await BuildAsync());
     }
@@ -203,7 +293,9 @@ public class SetupController : ControllerBase
         List<StepStatus> Steps,
         List<string> Missing,
         int CameraCount,
-        int PeopleCount);
+        int PeopleCount,
+        // Paid AND switched on. The dashboard, sidebar and /cameras read this to decide what to show.
+        List<string> EnabledModels);
 
     private async Task<SetupView> BuildAsync()
     {
@@ -211,21 +303,23 @@ public class SetupController : ControllerBase
         var cameraCount = _cameras.ForTenant(Tenant).Count;
         var peopleCount = (await _faces.GetPeopleDetailsAsync()).Count;
 
-        var needsPeople = state.Purchase.Models.Contains("face");
+        var enabled = state.ActiveModels();
+
+        // People are only needed while Face Recognition is bought and switched on
+        var needsPeople = enabled.Contains("face");
 
         var steps = new List<StepStatus>
         {
             new("company",  !string.IsNullOrWhiteSpace(state.Company.Name) && IsEmail(state.Company.ContactEmail), true),
             new("purchase", state.Purchase.Models.Count > 0 && state.Purchase.Paid, true),
             new("cameras",  cameraCount > 0, true),
-            // People are only needed when Face Recognition was bought
             new("people",   !needsPeople || peopleCount > 0, needsPeople),
             new("alerts",   state.Alerts.Emails.Count > 0, true),
         };
 
         var missing = steps.Where(s => s.Required && !s.Done).Select(s => s.Key).ToList();
 
-        return new SetupView(state, steps, missing, cameraCount, peopleCount);
+        return new SetupView(state, steps, missing, cameraCount, peopleCount, enabled);
     }
 
     private static bool IsEmail(string? value) =>
