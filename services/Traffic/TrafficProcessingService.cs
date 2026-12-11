@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Reflection;
 using System.Threading.Channels;
 using AIManagement.Api.Controllers;
 using Microsoft.Extensions.Options;
@@ -139,27 +140,28 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
         }
 
         if (!req.DetectLanes && !req.DetectSpeed && !req.ReadPlates) return "Turn on at least one of lanes, speed or plates.";
-        if (!File.Exists(Path.Combine("configs", "default.yaml")))
-            return $"configs/default.yaml not found. The API's working directory is '{Directory.GetCurrentDirectory()}': " +
-                   "copy the configs and models folders there.";
+
+        var defaultConfigPath = ResolveDefaultConfigPath();
+        if (!File.Exists(defaultConfigPath))
+            return $"default.yaml not found. Checked path: '{defaultConfigPath}'. Content root: '{_contentRoot}'. " +
+                   $"Working directory: '{Directory.GetCurrentDirectory()}'. Copy the configs and models folders into the content root.";
 
         string? lanes = null, speed = null;
         if (req.DetectLanes &&
-    (lanes = TrafficCalibrationController.PathFor(
-        _contentRoot, "lane", req.LanesFile)) is null)
+            (lanes = TrafficCalibrationController.PathFor(_contentRoot, "lane", req.LanesFile)) is null)
         {
             return "LanesFile is required (a file name inside services/traffic/Calibration/lane) and must exist.";
         }
         if (req.DetectSpeed &&
-     (speed = TrafficCalibrationController.PathFor(
-         _contentRoot, "speed", req.SpeedFile)) is null)
+            (speed = TrafficCalibrationController.PathFor(_contentRoot, "speed", req.SpeedFile)) is null)
         {
             return "SpeedFile is required (a file name inside services/traffic/Calibration/speed) and must exist.";
         }
         session = new Session(Guid.NewGuid().ToString("N")[..8], src, req.DetectLanes, req.DetectSpeed, req.ReadPlates,
-        lanes, speed, string.IsNullOrWhiteSpace(req.OcrProfile) ? null : req.OcrProfile.Trim(),
-        req.PlatesOnlyOnViolation, req.SpeedLimitKmh, req.Confidence, req.SaveVideo,
-        req.HideLaneColors, req.HideSpeedZone, req.HideVehiclesOutsideLanes, req.HidePlates); return null;
+            lanes, speed, string.IsNullOrWhiteSpace(req.OcrProfile) ? null : req.OcrProfile.Trim(),
+            req.PlatesOnlyOnViolation, req.SpeedLimitKmh, req.Confidence, req.SaveVideo,
+            req.HideLaneColors, req.HideSpeedZone, req.HideVehiclesOutsideLanes, req.HidePlates);
+        return null;
     }
 
 
@@ -180,6 +182,78 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
         );
 
         return File.Exists(path) ? path : null;
+    }
+
+    // ============================================================ config and model paths
+
+    /// <summary>First existing default.yaml; if none exists, the expected content-root location (for the error message).</summary>
+    private string ResolveDefaultConfigPath()
+    {
+        string preferred = Path.Combine(_contentRoot, "configs", "default.yaml");
+        string[] candidates =
+        {
+            preferred,
+            Path.Combine(Directory.GetCurrentDirectory(), "configs", "default.yaml"),
+            Path.Combine(AppContext.BaseDirectory, "configs", "default.yaml"),
+            Path.Combine(_contentRoot, "services", "Traffic", "Calibration", "default.yaml"),
+        };
+        return candidates.FirstOrDefault(File.Exists) ?? preferred;
+    }
+
+    /// <summary>
+    /// Turns relative paths inside the loaded config into absolute ones. A value is changed only if it does not
+    /// resolve from the working directory (so what works today is untouched) and does exist under another root.
+    /// </summary>
+    private void ResolveRelativePaths(object cfg, string configPath)
+    {
+        var configDir = Path.GetDirectoryName(Path.GetFullPath(configPath))!;
+        string[] roots =
+        {
+            Directory.GetParent(configDir)?.FullName ?? configDir,   // the folder that holds configs/
+            _contentRoot,
+            AppContext.BaseDirectory,
+            configDir,
+        };
+        Visit(cfg, roots, new HashSet<object>(ReferenceEqualityComparer.Instance));
+    }
+
+    private void Visit(object node, string[] roots, HashSet<object> seen)
+    {
+        if (!seen.Add(node)) return;
+
+        foreach (var p in node.GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (!p.CanRead || p.GetIndexParameters().Length > 0) continue;
+            var value = p.GetValue(node);
+
+            if (value is string text)
+            {
+                if (p.CanWrite && FindUnderRoots(text, roots) is { } full)
+                {
+                    p.SetValue(node, full);
+                    _log.LogInformation("Traffic config path {Property}: {Relative} -> {Full}", p.Name, text, full);
+                }
+            }
+            // only walk into the config's own section classes, not framework types
+            else if (value is not null && p.PropertyType.IsClass && p.PropertyType.Assembly == node.GetType().Assembly)
+            {
+                Visit(value, roots, seen);
+            }
+        }
+    }
+
+    private static string? FindUnderRoots(string value, string[] roots)
+    {
+        if (string.IsNullOrWhiteSpace(value) || Path.IsPathRooted(value)) return null;
+
+        // must look like a path: has a folder part or an extension (so a profile name is never rewritten)
+        if (value.IndexOfAny(new[] { '/', '\\' }) < 0 && !Path.HasExtension(value)) return null;
+
+        if (File.Exists(value) || Directory.Exists(value)) return null;    // already works as it is
+
+        return roots
+            .Select(root => Path.GetFullPath(Path.Combine(root, value)))
+            .FirstOrDefault(full => File.Exists(full) || Directory.Exists(full));
     }
 
     // ============================================================ background loop
@@ -207,7 +281,7 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
                     _log.LogError(ex, "Traffic analysis stopped with an error");
                     SetState("error", ex.Message);
                 }
-                
+
                 finally
                 {
                     active.Done.TrySetResult();
@@ -254,8 +328,10 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
     private RunOutcome RunOnce(Session s, CancellationToken ct)
     {
         // fresh config per run: the engine writes the calibration path / overrides into it
-        var cfg = AutonoxConfig.Load("configs/default.yaml");
-        _log.LogInformation("Traffic start: lanes={Lanes} speed={Speed}", s.LanesPath, s.SpeedPath);
+        var configPath = ResolveDefaultConfigPath();
+        var cfg = AutonoxConfig.Load(configPath);
+        ResolveRelativePaths(cfg, configPath);
+        _log.LogInformation("Traffic start: config={Config} lanes={Lanes} speed={Speed}", configPath, s.LanesPath, s.SpeedPath);
         if (s.OcrProfile != null) cfg.Plates.OcrProfile = s.OcrProfile;
         if (s.LimitKmh is { } lim) cfg.Speed.LimitKmh = lim;
         if (s.Confidence is { } conf) cfg.Detector.Conf = conf;
@@ -273,7 +349,7 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
             throw new StreamUnavailableException("The stream delivered no usable frame.");
 
         int srcW = first.Cols, srcH = first.Rows;
-        
+
         using var engine = new LiveTrafficEngine(cfg, new LiveTrafficOptions
         {
             DoLane = s.DoLane,
@@ -389,12 +465,6 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
             if (rec is not null) _recorder.Complete(rec);     // close the file and convert it in the background
         }
     }
-
-
-
-
-
-
 
     // ============================================================ broadcasting
 

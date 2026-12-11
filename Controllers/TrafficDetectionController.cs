@@ -128,19 +128,40 @@ public sealed class TrafficDetectionController : ControllerBase
 
     /// <summary>GET /api/traffic-detection/calibrations: the .json files in the configs folder, split into lane and speed lists.</summary>
     [HttpGet("calibrations")]
-    public IActionResult Calibrations()
+    public IActionResult Calibrations([FromServices] IWebHostEnvironment env, [FromServices] IConfiguration config)
     {
-        var files = Directory.Exists(ConfigsDir)
-            ? Directory.EnumerateFiles(ConfigsDir, "*.json")
-                .Select(Path.GetFileName).OfType<string>()
-                .OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList()
-            : new List<string>();
+        var extraRoot = config["Traffic:CalibrationFolder"];
+        var folders = TrafficCalibrationController.Folders(env.ContentRootPath, "lane", extraRoot)
+            .Concat(TrafficCalibrationController.Folders(env.ContentRootPath, "speed", extraRoot))
+            .Concat(new[] { Path.GetFullPath(ConfigsDir) })
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Where(Directory.Exists)
+            .ToList();
 
+        var files = folders
+            .SelectMany(f => Directory.EnumerateFiles(f, "*.json"))
+            .Select(Path.GetFileName)
+            .OfType<string>()
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
-        // "…lane…" files go to the lane list, "…speed…" to the speed list, anything else to both.
-        var lanes = files.OrderByDescending(n => n.Contains("lane", StringComparison.OrdinalIgnoreCase)).ThenBy(n => n).ToList();
-        var speed = files.OrderByDescending(n => n.Contains("speed", StringComparison.OrdinalIgnoreCase)).ThenBy(n => n).ToList();
-        return Ok(new { lanes, speed, folder = Path.GetFullPath(ConfigsDir) });
+        var lanes = files
+            .OrderByDescending(n => n.Contains("lane", StringComparison.OrdinalIgnoreCase))
+            .ThenBy(n => n, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var speed = files
+            .OrderByDescending(n => n.Contains("speed", StringComparison.OrdinalIgnoreCase))
+            .ThenBy(n => n, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        return Ok(new
+        {
+            lanes,
+            speed,
+            folder = folders.FirstOrDefault() ?? Path.GetFullPath(ConfigsDir)
+        });
     }
 
     /// <summary>POST /api/traffic-detection/calibrations (multipart, field "file"): saves a calibration .json into configs.</summary>
