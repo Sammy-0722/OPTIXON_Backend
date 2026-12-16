@@ -99,13 +99,15 @@ public sealed record TrafficStatus(
 
 public interface ITrafficProcessingService
 {
-    StartResult TryStart(StartTrafficRequest request, out string? error);
-    Task<TrafficStatus> StopAnalysisAsync(CancellationToken ct);
-    TrafficStatus GetStatus();
+    string? OwnerTenantId { get; }
+
+    StartResult TryStart(StartTrafficRequest request, out string? error, string? tenantId = null);
+    Task<TrafficStatus> StopAnalysisAsync(CancellationToken ct, string? tenantId = null);
+    TrafficStatus GetStatus(string? tenantId = null);
     /// <summary>What the detector found most recently (kept after stop, cleared on the next start).</summary>
-    TrafficResults GetResults();
+    TrafficResults GetResults(string? tenantId = null);
     /// <summary>Latest annotated frame as a JPEG, or null if none yet.</summary>
-    byte[]? GetSnapshotJpeg();
+    byte[]? GetSnapshotJpeg(string? tenantId = null);
 }
 
 /// <summary>Backend-only proof that detection works: counts, the vehicles in the last frame and recent violations.</summary>
