@@ -8,6 +8,7 @@ namespace AIManagement.Api.services;
 
 /// <summary>status: recording | processing | ready | ready-no-h264 (ffmpeg missing: file exists but may not play in a browser) | failed</summary>
 public sealed record RecordingInfo(string FileName, long SizeBytes, DateTimeOffset CreatedAt, string Status, string? Url, bool CanRerender = false, string? RecordedFlags = null);
+
 /// <summary>Writes the annotated frames of one analysis to an MP4. Created by TrafficRecordingService.Begin().</summary>
 public sealed class RecordingWriter : IDisposable
 {
@@ -66,7 +67,16 @@ public sealed class RecordingWriter : IDisposable
 /// <summary>Saves, converts (ffmpeg -> browser-playable H.264), lists and deletes result videos.</summary>
 public sealed class TrafficRecordingService
 {
-    private static readonly Regex SafeName = new(@"^traffic_\d{8}_\d{6}_[0-9a-f]{8}\.mp4$", RegexOptions.Compiled);
+    private static readonly Regex SafeName =
+        new(@"^traffic_(?:(?<t>[a-z0-9_-]{1,64})_)?\d{8}_\d{6}_[0-9a-f]{8}\.mp4$", RegexOptions.Compiled);
+
+    // The company a recording belongs to (null for a name this service did not create)
+    private static string? OwnerOf(string fileName)
+    {
+        var m = SafeName.Match(fileName);
+        if (!m.Success) return null;
+        return m.Groups["t"].Success ? m.Groups["t"].Value : TenantPaths.DefaultTenant;
+    }
 
     private readonly TrafficOptions _opt;
     private readonly ILogger<TrafficRecordingService> _log;
@@ -80,6 +90,7 @@ public sealed class TrafficRecordingService
         Folder = Path.GetFullPath(_opt.RecordingsDir);
         Directory.CreateDirectory(Folder);
     }
+
     public string SidecarDir => Path.Combine(Folder, "raw");
     public string VariantDir => Path.Combine(Folder, "variants");
     public string RawVideoPath(string fileName) => Path.Combine(SidecarDir, Path.GetFileNameWithoutExtension(fileName) + ".frames.avi");
@@ -100,6 +111,7 @@ public sealed class TrafficRecordingService
         try { var p = FlagsPath(fileName); return File.Exists(p) ? File.ReadAllText(p).Trim() : null; }
         catch { return null; }
     }
+
     internal void DeleteSidecars(string fileName)
     {
         SafeDelete(RawVideoPath(fileName));
@@ -117,18 +129,19 @@ public sealed class TrafficRecordingService
     }
 
     /// <summary>Starts a new recording. Width/height are the annotated frame size; larger frames are shrunk and made even.</summary>
-    public RecordingWriter Begin(string sessionId, int width, int height)
+    public RecordingWriter Begin(string sessionId, int width, int height, string? tenantId = null)
     {
+        var tenant = TenantPaths.Normalize(tenantId);
         double k = width > _opt.RecordMaxWidth ? (double)_opt.RecordMaxWidth / width : 1.0;
         int w = Math.Max(2, (int)Math.Round(width * k) / 2 * 2);          // H.264 needs even sizes
         int h = Math.Max(2, (int)Math.Round(height * k) / 2 * 2);
-        string name = $"traffic_{DateTime.Now:yyyyMMdd_HHmmss}_{sessionId}";
+        string name = $"traffic_{tenant}_{DateTime.Now:yyyyMMdd_HHmmss}_{sessionId}";
 
         var writer = new RecordingWriter(Path.Combine(Folder, name + ".raw.mp4"), Path.Combine(Folder, name + ".mp4"),
             Math.Max(1, _opt.RecordFps), new Size(w, h));
         _status[writer.FileName] = "recording";
         _log.LogInformation("Recording to {File}", writer.FinalPath);
-        PruneOld();
+        PruneOld(tenant);
         return writer;
     }
 
@@ -169,19 +182,21 @@ public sealed class TrafficRecordingService
         }
     }
 
-    public IReadOnlyList<RecordingInfo> List()
+    public IReadOnlyList<RecordingInfo> List(string? tenantId = null)
     {
+        var tenant = TenantPaths.Normalize(tenantId);
         var items = new Dictionary<string, RecordingInfo>();
         foreach (var f in Directory.EnumerateFiles(Folder, "traffic_*.mp4"))
         {
             if (f.EndsWith(".raw.mp4", StringComparison.OrdinalIgnoreCase)) continue;
             var fi = new FileInfo(f);
+            if (OwnerOf(fi.Name) != tenant) continue;
             string status = _status.TryGetValue(fi.Name, out var s) ? s : "ready";
             bool done = status is "ready" or "ready-no-h264";
             items[fi.Name] = new RecordingInfo(fi.Name, fi.Length, fi.CreationTimeUtc, status, UrlFor(fi.Name),
                 done && HasSidecar(fi.Name), done ? RecordedFlags(fi.Name) : null);
         }
-        foreach (var kv in _status.Where(k => k.Value is "recording" or "processing" or "failed"))
+        foreach (var kv in _status.Where(k => (k.Value is "recording" or "processing" or "failed") && OwnerOf(k.Key) == tenant))
         {
             if (items.ContainsKey(kv.Key)) continue;
             var raw = new FileInfo(Path.Combine(Folder, Path.ChangeExtension(kv.Key, null) + ".raw.mp4"));
@@ -192,17 +207,18 @@ public sealed class TrafficRecordingService
     }
 
     /// <summary>Full path of a finished recording, or null. Only names this service created are accepted.</summary>
-    public string? Resolve(string fileName)
+    public string? Resolve(string fileName, string? tenantId = null)
     {
         if (!SafeName.IsMatch(fileName)) return null;
+        if (OwnerOf(fileName) != TenantPaths.Normalize(tenantId)) return null;   // another company's recording
         if (_status.TryGetValue(fileName, out var s) && s is "recording" or "processing") return null;
         var path = Path.Combine(Folder, fileName);
         return File.Exists(path) ? path : null;
     }
 
-    public bool Delete(string fileName)
+    public bool Delete(string fileName, string? tenantId = null)
     {
-        var path = Resolve(fileName);
+        var path = Resolve(fileName, tenantId);
         if (path is null) return false;
         File.Delete(path);
         DeleteSidecars(fileName);
@@ -213,11 +229,11 @@ public sealed class TrafficRecordingService
     private static string UrlFor(string name) => "/api/traffic-detection/recordings/" + name;
 
     /// <summary>Keeps disk use bounded: only the newest MaxRecordings finished videos are kept.</summary>
-    private void PruneOld()
+    private void PruneOld(string tenant)
     {
         if (_opt.MaxRecordings <= 0) return;
         var old = new DirectoryInfo(Folder).EnumerateFiles("traffic_*.mp4")
-            .Where(f => !f.Name.EndsWith(".raw.mp4", StringComparison.OrdinalIgnoreCase))
+            .Where(f => !f.Name.EndsWith(".raw.mp4", StringComparison.OrdinalIgnoreCase) && OwnerOf(f.Name) == tenant)
             .OrderByDescending(f => f.CreationTimeUtc).Skip(_opt.MaxRecordings).ToList();
         foreach (var f in old) { SafeDelete(f.FullName); DeleteSidecars(f.Name); _status.TryRemove(f.Name, out _); }
     }
@@ -243,7 +259,10 @@ public sealed class TrafficRecordingService
         if (exe is null) return false;
         var psi = new ProcessStartInfo(exe)
         {
-            RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
         };
         foreach (var a in new[] { "-y", "-i", raw, "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-c:v", "libx264",
                                   "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-movflags", "+faststart", output })

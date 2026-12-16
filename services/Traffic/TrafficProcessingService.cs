@@ -1,10 +1,8 @@
 using System.Diagnostics;
-using System.Reflection;
 using System.Threading.Channels;
 using AIManagement.Api.Controllers;
 using Microsoft.Extensions.Options;
 using OpenCvSharp;
-
 
 namespace AIManagement.Api.services;
 
@@ -19,11 +17,11 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
     private sealed record Session(
         string Id, string Source, bool DoLane, bool DoSpeed, bool DoPlates, string? LanesPath, string? SpeedPath,
         string? OcrProfile, bool PlatesOnlyOnViolation, double? LimitKmh, double? Confidence, bool SaveVideo,
-        bool HideLaneColors, bool HideSpeedZone, bool HideOutside, bool HidePlates);
+        bool HideLaneColors, bool HideSpeedZone, bool HideOutside, bool HidePlates,
+        string TenantId);
 
     private sealed class Active
     {
-
         public Active(Session s) { S = s; }
         public Session S { get; }
         public CancellationTokenSource Cts { get; } = new();
@@ -42,6 +40,7 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
     private readonly Channel<Active> _queue = Channel.CreateUnbounded<Active>();
     private Active? _active;
     private int _busy;
+    private volatile string? _ownerTenant;   // company of the current / last session
 
     private volatile string _state = "idle";
     private volatile string? _message;
@@ -60,6 +59,7 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
 
     private readonly TrafficUploadService _uploads;
     private readonly string _contentRoot;
+
     public TrafficProcessingService(ITrafficBroadcaster broadcaster, PlateModelsService plateModels, TrafficRecordingService recorder,
         TrafficUploadService uploads, IOptions<TrafficOptions> options, ILogger<TrafficProcessingService> log, IWebHostEnvironment env)
     {
@@ -67,20 +67,30 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
         _opt = options.Value; _log = log; _contentRoot = env.ContentRootPath;
     }
 
+    /// <summary>Company of the current or last session (for the hourly tracker).</summary>
+    public string? OwnerTenantId => _ownerTenant;
+
+    private bool Owns(string? tenantId) =>
+        string.Equals(_ownerTenant, TenantPaths.Normalize(tenantId), StringComparison.Ordinal);
+
     // ============================================================ control API (called by the controller)
 
-    public StartResult TryStart(StartTrafficRequest req, out string? error)
+    public StartResult TryStart(StartTrafficRequest req, out string? error, string? tenantId = null)
     {
-        error = Validate(req, out var session);
+        var tenant = TenantPaths.Normalize(tenantId);
+        error = Validate(req, tenant, out var session);
         if (error != null) return StartResult.Invalid;
 
         if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0)
         {
-            error = "An analysis is already running. Stop it first.";
+            error = string.Equals(_ownerTenant, tenant, StringComparison.Ordinal)
+                ? "An analysis is already running. Stop it first."
+                : "The traffic analyzer is busy with another company's session. Try again shortly.";
             return StartResult.AlreadyRunning;
         }
         var active = new Active(session!);
         _active = active;
+        _ownerTenant = tenant;        // before SetState, so its messages go to this company's group
         _sessionId = session!.Id;
         _source = string.IsNullOrWhiteSpace(req.UploadId) ? RtspFrameGrabber.Redact(session.Source) : "Uploaded video";
         _startedAt = DateTimeOffset.UtcNow;
@@ -93,37 +103,44 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
         return StartResult.Started;
     }
 
-    public async Task<TrafficStatus> StopAnalysisAsync(CancellationToken ct)
+    public async Task<TrafficStatus> StopAnalysisAsync(CancellationToken ct, string? tenantId = null)
     {
         var a = _active;
-        if (a is null) return GetStatus();
+        if (a is null || !string.Equals(a.S.TenantId, TenantPaths.Normalize(tenantId), StringComparison.Ordinal))
+            return GetStatus(tenantId);   // nothing of yours to stop
         SetState("stopping", null);
         try { a.Cts.Cancel(); } catch (ObjectDisposedException) { }
         await Task.WhenAny(a.Done.Task, Task.Delay(TimeSpan.FromSeconds(10), ct));
-        return GetStatus();
+        return GetStatus(tenantId);
     }
 
-    public TrafficStatus GetStatus() =>
-        new(_state, _message, _sessionId, _source, _startedAt, Interlocked.Read(ref _frames), Math.Round(_fps, 1), _recordingFile);
+    public TrafficStatus GetStatus(string? tenantId = null) =>
+        Owns(tenantId)
+            ? new(_state, _message, _sessionId, _source, _startedAt, Interlocked.Read(ref _frames), Math.Round(_fps, 1), _recordingFile)
+            : new("idle", null, null, null, null, 0, 0, null);
 
-    public TrafficResults GetResults()
+    public TrafficResults GetResults(string? tenantId = null)
     {
+        if (!Owns(tenantId))
+            return new TrafficResults("idle", null, 0, 0, null,
+                Array.Empty<LiveVehicle>(), Array.Empty<LiveEvent>(), false);
+
         LiveEvent[] events;
         lock (_evLock) events = _recentEvents.Select(e => e with { ThumbBase64 = null }).ToArray();   // thumbnails left out: they are big
         return new TrafficResults(_state, _sessionId, Interlocked.Read(ref _frames), Math.Round(_fps, 1),
             _lastStats, _lastVehicles, events, _lastJpeg is not null);
     }
 
-    public byte[]? GetSnapshotJpeg() => _lastJpeg;
+    public byte[]? GetSnapshotJpeg(string? tenantId = null) => Owns(tenantId) ? _lastJpeg : null;
 
-    private string? Validate(StartTrafficRequest req, out Session? session)
+    private string? Validate(StartTrafficRequest req, string tenant, out Session? session)
     {
         session = null;
 
         string src;
         if (!string.IsNullOrWhiteSpace(req.UploadId))
         {
-            var path = _uploads.Resolve(req.UploadId);
+            var path = _uploads.Resolve(req.UploadId, tenant);
             if (path is null) return "The uploaded video was not found. Upload it again.";
             src = path;
         }
@@ -141,119 +158,28 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
 
         if (!req.DetectLanes && !req.DetectSpeed && !req.ReadPlates) return "Turn on at least one of lanes, speed or plates.";
 
-        var defaultConfigPath = ResolveDefaultConfigPath();
+        var defaultConfigPath = TrafficConfigPaths.ResolveDefaultConfigPath(_contentRoot);
         if (!File.Exists(defaultConfigPath))
             return $"default.yaml not found. Checked path: '{defaultConfigPath}'. Content root: '{_contentRoot}'. " +
                    $"Working directory: '{Directory.GetCurrentDirectory()}'. Copy the configs and models folders into the content root.";
 
         string? lanes = null, speed = null;
         if (req.DetectLanes &&
-            (lanes = TrafficCalibrationController.PathFor(_contentRoot, "lane", req.LanesFile)) is null)
+            (lanes = TrafficCalibrationController.PathFor(_contentRoot, "lane", req.LanesFile, null, tenant)) is null)
         {
             return "LanesFile is required (a file name inside services/traffic/Calibration/lane) and must exist.";
         }
         if (req.DetectSpeed &&
-            (speed = TrafficCalibrationController.PathFor(_contentRoot, "speed", req.SpeedFile)) is null)
+            (speed = TrafficCalibrationController.PathFor(_contentRoot, "speed", req.SpeedFile, null, tenant)) is null)
         {
             return "SpeedFile is required (a file name inside services/traffic/Calibration/speed) and must exist.";
         }
         session = new Session(Guid.NewGuid().ToString("N")[..8], src, req.DetectLanes, req.DetectSpeed, req.ReadPlates,
             lanes, speed, string.IsNullOrWhiteSpace(req.OcrProfile) ? null : req.OcrProfile.Trim(),
             req.PlatesOnlyOnViolation, req.SpeedLimitKmh, req.Confidence, req.SaveVideo,
-            req.HideLaneColors, req.HideSpeedZone, req.HideVehiclesOutsideLanes, req.HidePlates);
+            req.HideLaneColors, req.HideSpeedZone, req.HideVehiclesOutsideLanes, req.HidePlates,
+            tenant);
         return null;
-    }
-
-
-    /// <summary>Only a bare file name is accepted and it is looked up inside ./configs: no path tricks from the client.</summary>
-    private static string? ResolveCalibration(string? name)
-    {
-        if (string.IsNullOrWhiteSpace(name)) return null;
-
-        var calibrationDirectory = Path.Combine(
-            AppContext.BaseDirectory,
-            "Traffic",
-            "Calibrations"
-        );
-
-        var path = Path.Combine(
-            calibrationDirectory,
-            Path.GetFileName(name.Trim())
-        );
-
-        return File.Exists(path) ? path : null;
-    }
-
-    // ============================================================ config and model paths
-
-    /// <summary>First existing default.yaml; if none exists, the expected content-root location (for the error message).</summary>
-    private string ResolveDefaultConfigPath()
-    {
-        string preferred = Path.Combine(_contentRoot, "configs", "default.yaml");
-        string[] candidates =
-        {
-            preferred,
-            Path.Combine(Directory.GetCurrentDirectory(), "configs", "default.yaml"),
-            Path.Combine(AppContext.BaseDirectory, "configs", "default.yaml"),
-            Path.Combine(_contentRoot, "services", "Traffic", "Calibration", "default.yaml"),
-        };
-        return candidates.FirstOrDefault(File.Exists) ?? preferred;
-    }
-
-    /// <summary>
-    /// Turns relative paths inside the loaded config into absolute ones. A value is changed only if it does not
-    /// resolve from the working directory (so what works today is untouched) and does exist under another root.
-    /// </summary>
-    private void ResolveRelativePaths(object cfg, string configPath)
-    {
-        var configDir = Path.GetDirectoryName(Path.GetFullPath(configPath))!;
-        string[] roots =
-        {
-            Directory.GetParent(configDir)?.FullName ?? configDir,   // the folder that holds configs/
-            _contentRoot,
-            AppContext.BaseDirectory,
-            configDir,
-        };
-        Visit(cfg, roots, new HashSet<object>(ReferenceEqualityComparer.Instance));
-    }
-
-    private void Visit(object node, string[] roots, HashSet<object> seen)
-    {
-        if (!seen.Add(node)) return;
-
-        foreach (var p in node.GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance))
-        {
-            if (!p.CanRead || p.GetIndexParameters().Length > 0) continue;
-            var value = p.GetValue(node);
-
-            if (value is string text)
-            {
-                if (p.CanWrite && FindUnderRoots(text, roots) is { } full)
-                {
-                    p.SetValue(node, full);
-                    _log.LogInformation("Traffic config path {Property}: {Relative} -> {Full}", p.Name, text, full);
-                }
-            }
-            // only walk into the config's own section classes, not framework types
-            else if (value is not null && p.PropertyType.IsClass && p.PropertyType.Assembly == node.GetType().Assembly)
-            {
-                Visit(value, roots, seen);
-            }
-        }
-    }
-
-    private static string? FindUnderRoots(string value, string[] roots)
-    {
-        if (string.IsNullOrWhiteSpace(value) || Path.IsPathRooted(value)) return null;
-
-        // must look like a path: has a folder part or an extension (so a profile name is never rewritten)
-        if (value.IndexOfAny(new[] { '/', '\\' }) < 0 && !Path.HasExtension(value)) return null;
-
-        if (File.Exists(value) || Directory.Exists(value)) return null;    // already works as it is
-
-        return roots
-            .Select(root => Path.GetFullPath(Path.Combine(root, value)))
-            .FirstOrDefault(full => File.Exists(full) || Directory.Exists(full));
     }
 
     // ============================================================ background loop
@@ -281,7 +207,6 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
                     _log.LogError(ex, "Traffic analysis stopped with an error");
                     SetState("error", ex.Message);
                 }
-
                 finally
                 {
                     active.Done.TrySetResult();
@@ -324,13 +249,14 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
             await Task.Delay(TimeSpan.FromSeconds(Math.Min(30, 2 * attempt)), ct);
         }
     }
+
     /// <summary>One connection to the stream, from open to drop/stop. Runs on a dedicated thread.</summary>
     private RunOutcome RunOnce(Session s, CancellationToken ct)
     {
         // fresh config per run: the engine writes the calibration path / overrides into it
-        var configPath = ResolveDefaultConfigPath();
+        var configPath = TrafficConfigPaths.ResolveDefaultConfigPath(_contentRoot);
         var cfg = AutonoxConfig.Load(configPath);
-        ResolveRelativePaths(cfg, configPath);
+        TrafficConfigPaths.ResolveRelativePaths(cfg, configPath, _contentRoot, _log);
         _log.LogInformation("Traffic start: config={Config} lanes={Lanes} speed={Speed}", configPath, s.LanesPath, s.SpeedPath);
         if (s.OcrProfile != null) cfg.Plates.OcrProfile = s.OcrProfile;
         if (s.LimitKmh is { } lim) cfg.Speed.LimitKmh = lim;
@@ -411,7 +337,7 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
                         {
                             try
                             {
-                                rec ??= _recorder.Begin(s.Id, frame.Cols, frame.Rows);
+                                rec ??= _recorder.Begin(s.Id, frame.Cols, frame.Rows, s.TenantId);
                                 _recordingFile = rec.FileName;
                                 rec.Write(frame, ts);
                             }
@@ -470,6 +396,8 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
 
     private void Broadcast(Session s, Mat annotated, LiveFrameResult r, EngineStats stats, int srcW, int srcH)
     {
+        var group = TrafficGroups.For(s.TenantId);
+
         // Encoded once per frame: used for the snapshot endpoint and (if the client can keep up) for SignalR.
         byte[] jpeg = EncodeJpeg(annotated, out int w, out int h);
         _lastJpeg = jpeg; _lastVehicles = r.Vehicles; _lastStats = stats;
@@ -478,7 +406,7 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
         foreach (var ev in r.NewEvents)
         {
             RememberEvent(ev);
-            Observe(_broadcaster.SendAsync(_opt.EventMethod, new TrafficEventPayload(s.Id, ev), _opt.HubGroup));
+            Observe(_broadcaster.SendAsync(_opt.EventMethod, new TrafficEventPayload(s.Id, ev), group));
         }
 
         // Frames are droppable: if the previous one is still on its way (slow client), skip this one
@@ -487,7 +415,7 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
 
         var payload = new TrafficFramePayload(s.Id, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             Convert.ToBase64String(jpeg), w, h, srcW, srcH, r.Vehicles, stats);
-        _frameSend = _broadcaster.SendAsync(_opt.FrameMethod, payload, _opt.HubGroup);
+        _frameSend = _broadcaster.SendAsync(_opt.FrameMethod, payload, group);
         Observe(_frameSend);
     }
 
@@ -529,6 +457,26 @@ public sealed class TrafficProcessingService : BackgroundService, ITrafficProces
     private void SetState(string state, string? message)
     {
         _state = state; _message = message;
-        Observe(_broadcaster.SendAsync(_opt.StatusMethod, new TrafficStatusPayload(state, message, _sessionId), _opt.HubGroup));
+        Observe(_broadcaster.SendAsync(_opt.StatusMethod, new TrafficStatusPayload(state, message, _sessionId), TrafficGroups.For(_ownerTenant)));
+    }
+    private readonly HashSet<string> _deniedLogged = new(StringComparer.Ordinal);
+
+    private bool Owns(string? tenantId, [System.Runtime.CompilerServices.CallerMemberName] string caller = "")
+    {
+        var requested = TenantPaths.Normalize(tenantId);
+        var owner = _ownerTenant;
+        var ok = string.Equals(owner, requested, StringComparison.Ordinal);
+
+        if (!ok)
+        {
+            var pair = $"{caller}|{owner ?? "<none>"}|{requested}";
+            bool first;
+            lock (_deniedLogged) first = _deniedLogged.Add(pair);
+            if (first)
+                _log.LogWarning(
+                    "Traffic {Caller} denied: raw='{Raw}' normalized='{Requested}' owner='{Owner}' state='{State}'",
+                    caller, tenantId ?? "<null>", requested, owner ?? "<none>", _state);
+        }
+        return ok;
     }
 }

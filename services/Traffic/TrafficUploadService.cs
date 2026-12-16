@@ -45,8 +45,15 @@ public sealed class TrafficUploadService
         _http = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(10) };
     }
 
+    private string TenantFolder(string? tenantId)
+    {
+        var dir = Path.Combine(Folder, TenantPaths.Folder(tenantId));
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
     /// <summary>Save a file chosen in the browser.</summary>
-    public async Task<UploadInfo> SaveAsync(IFormFile file, CancellationToken ct)
+    public async Task<UploadInfo> SaveAsync(IFormFile file, CancellationToken ct, string? tenantId = null)
     {
         if (file.Length == 0) throw new InvalidOperationException("The file is empty.");
         if (file.Length > MaxBytes) throw new InvalidOperationException($"The video is larger than {_opt.MaxUploadMb} MB.");
@@ -56,13 +63,13 @@ public sealed class TrafficUploadService
 
         Cleanup();
         var name = NewName(ext);
-        await using (var fs = File.Create(Path.Combine(Folder, name)))
+        await using (var fs = File.Create(Path.Combine(TenantFolder(tenantId), name)))
             await file.CopyToAsync(fs, ct);
         return new UploadInfo(name, name, file.Length);
     }
 
     /// <summary>Download a video from an http(s) link.</summary>
-    public async Task<UploadInfo> DownloadAsync(string? link, CancellationToken ct)
+    public async Task<UploadInfo> DownloadAsync(string? link, CancellationToken ct, string? tenantId = null)
     {
         if (!Uri.TryCreate(link?.Trim(), UriKind.Absolute, out var uri) ||
             (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
@@ -85,7 +92,7 @@ public sealed class TrafficUploadService
             var ext = Path.GetExtension(uri.AbsolutePath).ToLowerInvariant();
             if (!Allowed.Contains(ext)) ext = ".mp4";
             var name = NewName(ext);
-            path = Path.Combine(Folder, name);
+            path = Path.Combine(TenantFolder(tenantId), name);
 
             long total = 0;
             await using (var src = await res.Content.ReadAsStreamAsync(ct))
@@ -111,13 +118,13 @@ public sealed class TrafficUploadService
     }
 
     /// <summary>Full path of a stored video. Only bare names this service created are accepted.</summary>
-    public string? Resolve(string? uploadId)
+    public string? Resolve(string? uploadId, string? tenantId = null)
     {
         if (string.IsNullOrWhiteSpace(uploadId)) return null;
         var name = uploadId.Trim();
         if (name != Path.GetFileName(name) || !name.StartsWith("upload_", StringComparison.Ordinal)) return null;
         if (!Allowed.Contains(Path.GetExtension(name).ToLowerInvariant())) return null;
-        var path = Path.Combine(Folder, name);
+        var path = Path.Combine(Folder, TenantPaths.Folder(tenantId), name);
         return File.Exists(path) ? path : null;
     }
 
@@ -126,7 +133,7 @@ public sealed class TrafficUploadService
     private void Cleanup()
     {
         var cutoff = DateTime.UtcNow - TimeSpan.FromHours(Math.Max(1, _opt.UploadRetentionHours));
-        foreach (var f in Directory.EnumerateFiles(Folder, "upload_*"))
+        foreach (var f in Directory.EnumerateFiles(Folder, "upload_*", SearchOption.AllDirectories))
             if (File.GetCreationTimeUtc(f) < cutoff) TryDelete(f);   // a file still being analysed is skipped (locked)
     }
 
